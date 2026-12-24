@@ -1,0 +1,921 @@
+namespace binary_decompile
+
+// Loader for Ghidra's compiled SLEIGH spec (`.sla`, format 4): "sla" + version + a zlib stream of
+// packed elements (slaformat.cc, sleighbase.cc, slghsymbol.cc, semantics.cc). Everything is kept
+// in flat arenas and referenced by index.
+
+pub const NONE: u32 = 0xffff_ffff
+
+// Symbol kinds.
+pub const SYM_USEROP: u8 = 0
+pub const SYM_EPSILON: u8 = 1
+pub const SYM_VALUE: u8 = 2
+pub const SYM_VALUEMAP: u8 = 3
+pub const SYM_NAME: u8 = 4
+pub const SYM_VARNODE: u8 = 5
+pub const SYM_CONTEXT: u8 = 6
+pub const SYM_VARLIST: u8 = 7
+pub const SYM_OPERAND: u8 = 8
+pub const SYM_START: u8 = 9
+pub const SYM_END: u8 = 10
+pub const SYM_NEXT2: u8 = 11
+pub const SYM_SUBTABLE: u8 = 12
+
+// Pattern expression kinds.
+pub const EX_TOKEN: u8 = 0
+pub const EX_CONTEXT: u8 = 1
+pub const EX_CONST: u8 = 2
+pub const EX_OPERAND: u8 = 3
+pub const EX_START: u8 = 4
+pub const EX_END: u8 = 5
+pub const EX_PLUS: u8 = 6
+pub const EX_SUB: u8 = 7
+pub const EX_MULT: u8 = 8
+pub const EX_LSHIFT: u8 = 9
+pub const EX_RSHIFT: u8 = 10
+pub const EX_AND: u8 = 11
+pub const EX_OR: u8 = 12
+pub const EX_XOR: u8 = 13
+pub const EX_DIV: u8 = 14
+pub const EX_NEG: u8 = 15
+pub const EX_NOT: u8 = 16
+pub const EX_NEXT2: u8 = 17
+
+// ConstTpl kinds.
+pub const CT_REAL: u8 = 0
+pub const CT_HANDLE: u8 = 1
+pub const CT_START: u8 = 2
+pub const CT_NEXT: u8 = 3
+pub const CT_NEXT2: u8 = 4
+pub const CT_CURSPACE: u8 = 5
+pub const CT_CURSPACE_SIZE: u8 = 6
+pub const CT_SPACEID: u8 = 7
+pub const CT_RELATIVE: u8 = 8
+pub const CT_FLOW: u8 = 9
+
+// Handle selectors.
+pub const V_SPACE: u8 = 0
+pub const V_OFFSET: u8 = 1
+pub const V_SIZE: u8 = 2
+pub const V_OFFSET_PLUS: u8 = 3
+
+// Space kinds.
+pub const SPACE_CONST: u8 = 0
+pub const SPACE_UNIQUE: u8 = 1
+pub const SPACE_OTHER: u8 = 2
+pub const SPACE_NORMAL: u8 = 3
+
+@derive(Copy)
+pub struct Ct {
+    kind: u8 = 0
+    sel: u8 = 0
+    handle: u32 = 0
+    value: u64 = 0
+}
+
+@derive(Copy)
+pub struct Vt {
+    space: Ct
+    offset: Ct
+    size: Ct
+}
+
+@derive(Copy)
+pub struct OpT {
+    opc: u8
+    has_out: bool
+    out: Vt
+    in_start: u32
+    in_count: u32
+}
+
+@derive(Copy)
+pub struct HandleT {
+    space: Ct
+    size: Ct
+    ptrspace: Ct
+    ptroffset: Ct
+    ptrsize: Ct
+    temp_space: Ct
+    temp_offset: Ct
+}
+
+@derive(Copy)
+pub struct Tpl {
+    delay: u32
+    labels: u32
+    op_start: u32
+    op_count: u32
+    result: u32
+}
+
+@derive(Copy)
+pub struct Expr {
+    kind: u8 = 0
+    a: u32 = 0
+    b: u32 = 0
+    big: bool = false
+    signed: bool = false
+    bitstart: u32 = 0
+    bitend: u32 = 0
+    bytestart: u32 = 0
+    byteend: u32 = 0
+    shift: u32 = 0
+    value: i64 = 0
+}
+
+@derive(Copy)
+pub struct Block {
+    offset: u32
+    nonzero: i64
+    start: u32
+    count: u32
+}
+
+@derive(Copy)
+pub struct Pattern {
+    has_ctx: bool
+    ctx: Block
+    has_ins: bool
+    ins: Block
+}
+
+@derive(Copy)
+pub struct Node {
+    context: bool
+    startbit: u32
+    bitsize: u32
+    child_start: u32
+    pair_start: u32
+    pair_count: u32
+}
+
+@derive(Copy)
+pub struct Pair {
+    pat: u32
+    ctor: u32
+}
+
+@derive(Copy)
+pub struct Ctor {
+    first_ws: i64
+    minlen: u32
+    op_start: u32
+    op_count: u32
+    piece_start: u32
+    piece_count: u32
+    flowthru: u32
+    ctx_start: u32
+    ctx_count: u32
+    templ: u32
+    line: u32
+}
+
+pub struct Piece {
+    operand: u32
+    text: str
+}
+
+@derive(Copy)
+pub struct CtxOp {
+    commit: bool
+    num: u32
+    shift: u32
+    mask: u32
+    expr: u32
+}
+
+@derive(Copy)
+pub struct Sym {
+    kind: u8 = 0
+    name: u32 = 0
+    patval: u32 = 0xffff_ffff
+    start: u32 = 0
+    count: u32 = 0
+    space: u32 = 0
+    off: u64 = 0
+    size: u32 = 0
+    reloffset: u32 = 0
+    offsetbase: i64 = -1
+    minlen: u32 = 0
+    triple: u32 = 0xffff_ffff
+    defexp: u32 = 0xffff_ffff
+    index: u32 = 0
+    low: u32 = 0
+    high: u32 = 0
+    root: u32 = 0xffff_ffff
+}
+
+pub struct Space {
+    name: str
+    index: u32
+    size: u32
+    wordsize: u32
+    kind: u8
+    delay: u32
+    physical: bool
+    big: bool
+}
+
+pub struct Sla {
+    spaces: Vec<Space>
+    default_space: u32 = 0
+    unique_space: u32 = 0
+    register_space: u32 = 0
+    uniqbase: u64 = 0
+    uniqmask: u32 = 0
+    syms: Vec<Sym>
+    names: Vec<str>
+    exprs: Vec<Expr>
+    ctors: Vec<Ctor>
+    operand_ids: Vec<u32>
+    pieces: Vec<Piece>
+    ctxops: Vec<CtxOp>
+    tpls: Vec<Tpl>
+    ops: Vec<OpT>
+    vts: Vec<Vt>
+    handles: Vec<HandleT>
+    nodes: Vec<Node>
+    node_children: Vec<u32>
+    pairs: Vec<Pair>
+    pats: Vec<Pattern>
+    masks: Vec<u32>
+    vals: Vec<u32>
+    map_values: Vec<i64>
+    name_table: Vec<str>
+    var_list: Vec<u32>
+    root: u32 = 0
+}
+
+pub fn Sla.parse(file: [u8]) -> Sla fails { Fail, std.compress.deflate.Error, std.Malformed } {
+    if file.len() < 6 || file[0] != 's' || file[1] != 'l' || file[2] != 'a' {
+        fail Fail { what: "not a SLEIGH .sla file" }
+    }
+    if file[3] != 4 {
+        fail Fail { what: ".sla format ${file[3]} is not supported; use the x86-64.sla from Ghidra 12.2" }
+    }
+    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(
+        file[4..],
+        std.compress.deflate.Options { max_out: 268_435_456, size_hint: file.len() * 10 },
+    )?
+    let d: Dec = Dec.new(move raw)
+    let s: Sla = Sla {
+        spaces: [],
+        syms: [],
+        names: [],
+        exprs: [],
+        ctors: [],
+        operand_ids: [],
+        pieces: [],
+        ctxops: [],
+        tpls: [],
+        ops: [],
+        vts: [],
+        handles: [],
+        nodes: [],
+        node_children: [],
+        pairs: [],
+        pats: [],
+        masks: [],
+        vals: [],
+        map_values: [],
+        name_table: [],
+        var_list: [],
+    }
+    d.expect(33)?
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            35 => {
+                if d.read_bool()? {
+                    fail Fail { what: "big-endian processors are not supported (x86-64 only)" }
+                }
+            }
+            37 => { s.uniqbase = d.read_uint()? }
+            39 => { s.uniqmask = d.read_uint()?.to_u32() }
+            _ => { d.skip_value()? }
+        }
+    }
+    // Source file index.
+    d.skip_element()?
+    load_spaces(mut s, mut d)?
+    load_symbols(mut s, mut d)?
+    let found: bool = false
+    for i in 0..s.syms.len() {
+        if s.syms[i].kind == SYM_SUBTABLE && s.names[s.syms[i].name.to_u64()] == "instruction" {
+            s.root = i.to_u32()
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail Fail { what: ".sla has no instruction table" }
+    }
+    s
+}
+
+priv fn load_spaces(mut s: Sla, mut d: Dec) fails { Fail, std.Malformed } {
+    s.spaces.push(Space { name: "const", index: 0, size: 8, wordsize: 1, kind: SPACE_CONST, delay: 0, physical: false, big: false })
+    d.expect(34)?
+    let default_name: str = ""
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        if a == 41 {
+            default_name = d.read_text()?
+        } else {
+            d.skip_value()?
+        }
+    }
+    while d.peek() != 0 {
+        let el: u32 = d.open()?
+        let sp: Space = Space { name: "", index: 0, size: 0, wordsize: 1, kind: SPACE_NORMAL, delay: 0, physical: false, big: false }
+        if el == 46 { sp.kind = SPACE_UNIQUE }
+        if el == 45 { sp.kind = SPACE_OTHER }
+        loop {
+            let a: u32 = d.attr()?
+            if a == 0 { break }
+            match a {
+                12 => { sp.name = d.read_text()? }
+                9 => { sp.index = d.read_uint()?.to_u32() }
+                15 => { sp.size = d.read_uint()?.to_u32() }
+                43 => { sp.wordsize = d.read_uint()?.to_u32() }
+                35 => { sp.big = d.read_bool()? }
+                42 => { sp.delay = d.read_uint()?.to_u32() }
+                44 => { sp.physical = d.read_bool()? }
+                _ => { d.skip_value()? }
+            }
+        }
+        d.close()?
+        if sp.kind == SPACE_UNIQUE {
+            sp.name = "unique"
+            sp.size = 4
+            s.unique_space = sp.index
+        }
+        if sp.kind == SPACE_OTHER {
+            sp.name = "OTHER"
+            sp.size = 8
+        }
+        if sp.name == default_name { s.default_space = sp.index }
+        if sp.name == "register" { s.register_space = sp.index }
+        if sp.index.to_u64() != s.spaces.len() {
+            fail Fail { what: ".sla spaces are out of order" }
+        }
+        s.spaces.push(move sp)
+    }
+    d.close()?
+}
+
+priv fn load_symbols(mut s: Sla, mut d: Dec) fails { Fail, std.Malformed } {
+    d.expect(38)?
+    let scopes: u64 = 0
+    let symbols: u64 = 0
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            45 => { scopes = d.read_uint()? }
+            46 => { symbols = d.read_uint()? }
+            _ => { d.skip_value()? }
+        }
+    }
+    for _ in 0..scopes {
+        d.skip_element()?
+    }
+    s.syms.reserve(symbols)
+    s.names.reserve(symbols)
+    for _ in 0..symbols {
+        s.syms.push(Sym {})
+        s.names.push("")
+    }
+    // Heads first: every symbol's kind is known before any content refers to it.
+    for _ in 0..symbols {
+        let el: u32 = d.open()?
+        let kind: u8 = match el {
+            26 => SYM_USEROP,
+            63 => SYM_EPSILON,
+            40 => SYM_VALUE,
+            74 => SYM_VALUEMAP,
+            65 => SYM_NAME,
+            24 => SYM_VARNODE,
+            42 => SYM_CONTEXT,
+            77 => SYM_VARLIST,
+            14 => SYM_OPERAND,
+            70 => SYM_START,
+            44 => SYM_END,
+            68 => SYM_NEXT2,
+            72 => SYM_SUBTABLE,
+            _ => 255,
+        }
+        if kind == 255 {
+            fail Fail { what: ".sla has an unknown symbol head $el" }
+        }
+        let name: str = ""
+        let id: u64 = 0
+        loop {
+            let a: u32 = d.attr()?
+            if a == 0 { break }
+            match a {
+                12 => { name = d.read_text()? }
+                3 => { id = d.read_uint()? }
+                _ => { d.skip_value()? }
+            }
+        }
+        d.close()?
+        s.syms[id].kind = kind
+        s.syms[id].name = id.to_u32()
+        s.names[id] = name
+    }
+    while d.peek() != 0 {
+        load_symbol(mut s, mut d)?
+    }
+    d.close()?
+}
+
+priv fn load_symbol(mut s: Sla, mut d: Dec) fails { Fail, std.Malformed } {
+    let _ = d.open()?
+    let id: u64 = 0
+    let sym: Sym = Sym {}
+    let numct: u64 = 0
+    let have_id: bool = false
+    let subsym: u32 = NONE
+    let off_attr: u64 = 0
+    let flow: bool = false
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            3 => {
+                id = d.read_uint()?
+                have_id = true
+            }
+            4 => { sym.space = d.read_uint()?.to_u32() }
+            6 => { off_attr = d.read_uint()? }
+            15 => { sym.size = d.read_uint()?.to_u32() }
+            48 => { sym.low = d.read_uint()?.to_u32() }
+            49 => { sym.high = d.read_uint()?.to_u32() }
+            50 => { flow = d.read_bool()? }
+            9 => { sym.index = d.read_uint()?.to_u32() }
+            19 => { sym.offsetbase = d.read_int()? }
+            18 => { sym.minlen = d.read_uint()?.to_u32() }
+            23 => { subsym = d.read_uint()?.to_u32() }
+            53 => { numct = d.read_uint()? }
+            _ => { d.skip_value()? }
+        }
+    }
+    if !have_id {
+        fail Fail { what: ".sla symbol without an id" }
+    }
+    let kind: u8 = s.syms[id].kind
+    sym.kind = kind
+    sym.name = id.to_u32()
+    sym.off = off_attr
+    sym.reloffset = off_attr.to_u32()
+    sym.triple = subsym
+    if kind == SYM_VALUE || kind == SYM_CONTEXT {
+        sym.patval = load_expr(mut s, mut d)?
+    } else if kind == SYM_VALUEMAP {
+        sym.patval = load_expr(mut s, mut d)?
+        sym.start = s.map_values.len().to_u32()
+        while d.peek() != 0 {
+            let _ = d.open()?
+            let v: i64 = 0
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 2 { v = d.read_int()? } else { d.skip_value()? }
+            }
+            d.close()?
+            s.map_values.push(v)
+        }
+        sym.count = s.map_values.len().to_u32() - sym.start
+    } else if kind == SYM_NAME {
+        sym.patval = load_expr(mut s, mut d)?
+        sym.start = s.name_table.len().to_u32()
+        while d.peek() != 0 {
+            let _ = d.open()?
+            // A tab marks an index with no register name.
+            let v: str = "\t"
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 12 { v = d.read_text()? } else { d.skip_value()? }
+            }
+            d.close()?
+            s.name_table.push(move v)
+        }
+        sym.count = s.name_table.len().to_u32() - sym.start
+    } else if kind == SYM_VARLIST {
+        sym.patval = load_expr(mut s, mut d)?
+        sym.start = s.var_list.len().to_u32()
+        while d.peek() != 0 {
+            let _ = d.open()?
+            let v: u32 = NONE
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 3 { v = d.read_uint()?.to_u32() } else { d.skip_value()? }
+            }
+            d.close()?
+            s.var_list.push(v)
+        }
+        sym.count = s.var_list.len().to_u32() - sym.start
+    } else if kind == SYM_OPERAND {
+        // The operand's own value expression, then an optional defining expression.
+        let _ = load_expr(mut s, mut d)?
+        if d.peek() != 0 {
+            sym.defexp = load_expr(mut s, mut d)?
+        }
+    } else if kind == SYM_USEROP {
+        // Index was read above.
+        sym.count = 0
+    } else if kind == SYM_SUBTABLE {
+        sym.start = s.ctors.len().to_u32()
+        while d.peek() != 0 {
+            let el: u32 = d.peek()
+            if el == 20 {
+                load_ctor(mut s, mut d)?
+            } else if el == 16 {
+                sym.root = load_node(mut s, mut d, sym.start)?
+            } else {
+                fail Fail { what: ".sla subtable has an unknown child $el" }
+            }
+        }
+        sym.count = s.ctors.len().to_u32() - sym.start
+        if sym.count.to_u64() != numct {
+            fail Fail { what: ".sla subtable constructor count mismatch" }
+        }
+    }
+    d.close()?
+    let _ = flow
+    s.syms[id] = sym
+}
+
+priv fn load_expr(mut s: Sla, mut d: Dec) -> u32 fails { Fail } {
+    let el: u32 = d.open()?
+    let e: Expr = Expr {}
+    e.kind = match el {
+        27 => EX_TOKEN,
+        29 => EX_CONTEXT,
+        58 => EX_CONST,
+        12 => EX_OPERAND,
+        61 => EX_START,
+        59 => EX_END,
+        54 => EX_PLUS,
+        56 => EX_SUB,
+        51 => EX_MULT,
+        49 => EX_LSHIFT,
+        55 => EX_RSHIFT,
+        47 => EX_AND,
+        53 => EX_OR,
+        57 => EX_XOR,
+        48 => EX_DIV,
+        50 => EX_NEG,
+        52 => EX_NOT,
+        60 => EX_NEXT2,
+        _ => 255,
+    }
+    if e.kind == 255 {
+        fail Fail { what: ".sla has an unknown pattern expression $el" }
+    }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            35 => { e.big = d.read_bool()? }
+            31 => { e.signed = d.read_bool()? }
+            14 => { e.bitstart = d.read_uint()?.to_u32() }
+            30 => { e.bitend = d.read_uint()?.to_u32() }
+            33 => { e.bytestart = d.read_uint()?.to_u32() }
+            32 => { e.byteend = d.read_uint()?.to_u32() }
+            29 => { e.shift = d.read_uint()?.to_u32() }
+            2 => { e.value = d.read_int()? }
+            9 => { e.bitstart = d.read_uint()?.to_u32() }
+            16 => { e.a = d.read_uint()?.to_u32() }
+            17 => { e.b = d.read_uint()?.to_u32() }
+            _ => { d.skip_value()? }
+        }
+    }
+    if e.kind >= EX_PLUS && e.kind <= EX_DIV {
+        e.a = load_expr(mut s, mut d)?
+        e.b = load_expr(mut s, mut d)?
+    } else if e.kind == EX_NEG || e.kind == EX_NOT {
+        e.a = load_expr(mut s, mut d)?
+    }
+    d.close()?
+    s.exprs.push(e)
+    s.exprs.len().to_u32() - 1
+}
+
+priv fn load_ctor(mut s: Sla, mut d: Dec) fails { Fail, std.Malformed } {
+    d.expect(20)?
+    let c: Ctor = Ctor {
+        first_ws: -1,
+        minlen: 0,
+        op_start: s.operand_ids.len().to_u32(),
+        op_count: 0,
+        piece_start: s.pieces.len().to_u32(),
+        piece_count: 0,
+        flowthru: NONE,
+        ctx_start: 0,
+        ctx_count: 0,
+        templ: NONE,
+        line: 0,
+    }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            27 => { c.first_ws = d.read_int()? }
+            26 => { c.minlen = d.read_uint()?.to_u32() }
+            24 => { c.line = d.read_uint()?.to_u32() }
+            _ => { d.skip_value()? }
+        }
+    }
+    // Context expressions are decoded while this constructor is still being read, so their
+    // ContextOp records are collected here and appended contiguously afterwards.
+    let ctx: Vec<CtxOp> = []
+    while d.peek() != 0 {
+        let el: u32 = d.peek()
+        if el == 15 {
+            let _ = d.open()?
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 3 { s.operand_ids.push(d.read_uint()?.to_u32()) } else { d.skip_value()? }
+            }
+            d.close()?
+        } else if el == 8 {
+            let _ = d.open()?
+            let text: str = ""
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 11 { text = d.read_text()? } else { d.skip_value()? }
+            }
+            d.close()?
+            s.pieces.push(Piece { operand: NONE, text })
+        } else if el == 17 {
+            let _ = d.open()?
+            let index: u32 = 0
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 3 { index = d.read_uint()?.to_u32() } else { d.skip_value()? }
+            }
+            d.close()?
+            s.pieces.push(Piece { operand: index, text: "" })
+        } else if el == 32 {
+            let _ = d.open()?
+            let op: CtxOp = CtxOp { commit: false, num: 0, shift: 0, mask: 0, expr: 0 }
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                match a {
+                    52 => { op.num = d.read_uint()?.to_u32() }
+                    29 => { op.shift = d.read_uint()?.to_u32() }
+                    8 => { op.mask = d.read_uint()?.to_u32() }
+                    _ => { d.skip_value()? }
+                }
+            }
+            op.expr = load_expr(mut s, mut d)?
+            d.close()?
+            ctx.push(op)
+        } else if el == 79 {
+            d.skip_element()?
+            ctx.push(CtxOp { commit: true, num: 0, shift: 0, mask: 0, expr: 0 })
+        } else if el == 21 {
+            c.templ = load_tpl(mut s, mut d)?
+        } else {
+            fail Fail { what: ".sla constructor has an unknown child $el" }
+        }
+    }
+    d.close()?
+    c.op_count = s.operand_ids.len().to_u32() - c.op_start
+    c.piece_count = s.pieces.len().to_u32() - c.piece_start
+    c.ctx_start = s.ctxops.len().to_u32()
+    for op in ctx {
+        s.ctxops.push(op)
+    }
+    c.ctx_count = s.ctxops.len().to_u32() - c.ctx_start
+    if c.piece_count == 1 {
+        c.flowthru = s.pieces[c.piece_start.to_u64()].operand
+    }
+    s.ctors.push(c)
+}
+
+priv fn load_tpl(mut s: Sla, mut d: Dec) -> u32 fails { Fail } {
+    d.expect(21)?
+    let t: Tpl = Tpl { delay: 0, labels: 0, op_start: s.ops.len().to_u32(), op_count: 0, result: NONE }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            42 => { t.delay = d.read_uint()?.to_u32() }
+            55 => { t.labels = d.read_uint()?.to_u32() }
+            54 => {
+                fail Fail { what: ".sla named p-code sections are not supported (x86 has none)" }
+            }
+            _ => { d.skip_value()? }
+        }
+    }
+    if d.peek() == 11 {
+        d.skip_element()?
+    } else {
+        d.expect(30)?
+        let space: Ct = load_const(mut d)?
+        let size: Ct = load_const(mut d)?
+        let ptrspace: Ct = load_const(mut d)?
+        let ptroffset: Ct = load_const(mut d)?
+        let ptrsize: Ct = load_const(mut d)?
+        let temp_space: Ct = load_const(mut d)?
+        let temp_offset: Ct = load_const(mut d)?
+        d.close()?
+        t.result = s.handles.len().to_u32()
+        s.handles.push(HandleT { space, size, ptrspace, ptroffset, ptrsize, temp_space, temp_offset })
+    }
+    while d.peek() != 0 {
+        d.expect(5)?
+        let zero: Ct = Ct {}
+        let op: OpT = OpT { opc: 0, has_out: false, out: Vt { space: zero, offset: zero, size: zero }, in_start: s.vts.len().to_u32(), in_count: 0 }
+        loop {
+            let a: u32 = d.attr()?
+            if a == 0 { break }
+            if a == 7 { op.opc = d.read_uint()?.to_u8() } else { d.skip_value()? }
+        }
+        if d.peek() == 11 {
+            d.skip_element()?
+        } else {
+            op.out = load_vt(mut d)?
+            op.has_out = true
+        }
+        while d.peek() != 0 {
+            let v: Vt = load_vt(mut d)?
+            s.vts.push(v)
+        }
+        op.in_count = s.vts.len().to_u32() - op.in_start
+        d.close()?
+        s.ops.push(op)
+    }
+    d.close()?
+    t.op_count = s.ops.len().to_u32() - t.op_start
+    s.tpls.push(t)
+    s.tpls.len().to_u32() - 1
+}
+
+priv fn load_vt(mut d: Dec) -> Vt fails { Fail } {
+    d.expect(2)?
+    let space: Ct = load_const(mut d)?
+    let offset: Ct = load_const(mut d)?
+    let size: Ct = load_const(mut d)?
+    d.close()?
+    Vt { space, offset, size }
+}
+
+priv fn load_const(mut d: Dec) -> Ct fails { Fail } {
+    let el: u32 = d.open()?
+    let c: Ct = Ct {}
+    c.kind = match el {
+        1 => CT_REAL,
+        4 => CT_HANDLE,
+        80 => CT_START,
+        81 => CT_NEXT,
+        82 => CT_NEXT2,
+        83 => CT_CURSPACE,
+        84 => CT_CURSPACE_SIZE,
+        3 => CT_SPACEID,
+        31 => CT_RELATIVE,
+        85 | 86 | 87 | 88 => CT_FLOW,
+        _ => 255,
+    }
+    if c.kind == 255 {
+        fail Fail { what: ".sla has an unknown constant template $el" }
+    }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            2 => {
+                let v: u64 = d.read_uint()?
+                if c.kind == CT_HANDLE { c.handle = v.to_u32() } else { c.value = v }
+            }
+            5 => { c.sel = d.read_uint()?.to_u8() }
+            28 => { c.value = d.read_uint()? }
+            4 => { c.value = d.read_uint()? }
+            _ => { d.skip_value()? }
+        }
+    }
+    d.close()?
+    c
+}
+
+priv fn load_node(mut s: Sla, mut d: Dec, ctor_base: u32) -> u32 fails { Fail } {
+    d.expect(16)?
+    let n: Node = Node { context: false, startbit: 0, bitsize: 0, child_start: 0, pair_start: s.pairs.len().to_u32(), pair_count: 0 }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            21 => { n.context = d.read_bool()? }
+            14 => { n.startbit = d.read_uint()?.to_u32() }
+            15 => { n.bitsize = d.read_uint()?.to_u32() }
+            _ => { d.skip_value()? }
+        }
+    }
+    let children: Vec<u32> = []
+    while d.peek() != 0 {
+        let el: u32 = d.peek()
+        if el == 9 {
+            let _ = d.open()?
+            let id: u32 = 0
+            loop {
+                let a: u32 = d.attr()?
+                if a == 0 { break }
+                if a == 3 { id = d.read_uint()?.to_u32() } else { d.skip_value()? }
+            }
+            let pat: u32 = load_pattern(mut s, mut d)?
+            d.close()?
+            s.pairs.push(Pair { pat, ctor: ctor_base + id })
+        } else if el == 16 {
+            let child: u32 = load_node(mut s, mut d, ctor_base)?
+            children.push(child)
+        } else {
+            fail Fail { what: ".sla decision node has an unknown child $el" }
+        }
+    }
+    d.close()?
+    n.pair_count = s.pairs.len().to_u32() - n.pair_start
+    if n.bitsize != 0 && children.len() != (1u64 << n.bitsize) {
+        fail Fail { what: ".sla decision node child count mismatch" }
+    }
+    n.child_start = s.node_children.len().to_u32()
+    for c in children {
+        s.node_children.push(c)
+    }
+    s.nodes.push(n)
+    s.nodes.len().to_u32() - 1
+}
+
+priv fn load_pattern(mut s: Sla, mut d: Dec) -> u32 fails { Fail } {
+    let zero: Block = Block { offset: 0, nonzero: 0, start: 0, count: 0 }
+    let p: Pattern = Pattern { has_ctx: false, ctx: zero, has_ins: false, ins: zero }
+    let el: u32 = d.open()?
+    if el == 18 {
+        p.has_ins = true
+        p.ins = load_block(mut s, mut d)?
+        d.close()?
+    } else if el == 10 {
+        p.has_ctx = true
+        p.ctx = load_block(mut s, mut d)?
+        d.close()?
+    } else if el == 19 {
+        d.expect(10)?
+        p.has_ctx = true
+        p.ctx = load_block(mut s, mut d)?
+        d.close()?
+        d.expect(18)?
+        p.has_ins = true
+        p.ins = load_block(mut s, mut d)?
+        d.close()?
+        d.close()?
+    } else {
+        fail Fail { what: ".sla has an unknown decision pattern $el" }
+    }
+    s.pats.push(p)
+    s.pats.len().to_u32() - 1
+}
+
+priv fn load_block(mut s: Sla, mut d: Dec) -> Block fails { Fail } {
+    d.expect(7)?
+    let b: Block = Block { offset: 0, nonzero: 0, start: s.masks.len().to_u32(), count: 0 }
+    loop {
+        let a: u32 = d.attr()?
+        if a == 0 { break }
+        match a {
+            6 => { b.offset = d.read_uint()?.to_u32() }
+            10 => { b.nonzero = d.read_int()? }
+            _ => { d.skip_value()? }
+        }
+    }
+    while d.peek() != 0 {
+        d.expect(6)?
+        let mask: u32 = 0
+        let val: u32 = 0
+        loop {
+            let a: u32 = d.attr()?
+            if a == 0 { break }
+            match a {
+                8 => { mask = d.read_uint()?.to_u32() }
+                2 => { val = d.read_uint()?.to_u32() }
+                _ => { d.skip_value()? }
+            }
+        }
+        d.close()?
+        s.masks.push(mask)
+        s.vals.push(val)
+    }
+    d.close()?
+    b.count = s.masks.len().to_u32() - b.start
+    b
+}

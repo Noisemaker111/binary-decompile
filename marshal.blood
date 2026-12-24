@@ -1,0 +1,223 @@
+namespace binary_decompile
+
+// Ghidra's "packed" marshaling (marshal.hh, PackedFormat): the byte form of both the compiled
+// `.sla` spec and every message the native decompiler sends or reads.
+
+const ELEMENT_START: u8 = 0x40
+const ELEMENT_END: u8 = 0x80
+const ATTRIBUTE: u8 = 0xc0
+
+pub struct Enc { b: std.bytes.Bytes }
+
+pub fn Enc.new() -> Enc { Enc { b: std.bytes.Bytes.new() } }
+
+priv fn put_header(mut e: Enc, kind: u8, id: u32) {
+    if id > 0x1f {
+        e.b.push_byte(kind | 0x20 | (id >> 7).to_u8())
+        e.b.push_byte((id & 0x7f).to_u8() | 0x80)
+    } else {
+        e.b.push_byte(kind | id.to_u8())
+    }
+}
+
+priv fn put_int(mut e: Enc, type_code: u8, val: u64) {
+    let groups: u32 = 0
+    let v: u64 = val
+    while v != 0 {
+        v >>= 7
+        groups += 1
+    }
+    e.b.push_byte((type_code << 4) | groups.to_u8())
+    let i: u32 = groups
+    while i > 0 {
+        i -= 1
+        e.b.push_byte(((val >> (i * 7)) & 0x7f).to_u8() | 0x80)
+    }
+}
+
+pub fn Enc.open(mut e: Enc, id: u32) { put_header(mut e, ELEMENT_START, id) }
+
+pub fn Enc.close(mut e: Enc, id: u32) { put_header(mut e, ELEMENT_END, id) }
+
+pub fn Enc.boolean(mut e: Enc, attr: u32, v: bool) {
+    put_header(mut e, ATTRIBUTE, attr)
+    e.b.push_byte(if v { 0x11 } else { 0x10 })
+}
+
+pub fn Enc.uint(mut e: Enc, attr: u32, v: u64) {
+    put_header(mut e, ATTRIBUTE, attr)
+    put_int(mut e, 4, v)
+}
+
+pub fn Enc.int(mut e: Enc, attr: u32, v: i64) {
+    put_header(mut e, ATTRIBUTE, attr)
+    if v < 0 {
+        put_int(mut e, 3, 0u64.wrapping_sub(v.to_u64()))
+    } else {
+        put_int(mut e, 2, v.to_u64())
+    }
+}
+
+/// An address space referenced by its index.
+pub fn Enc.space(mut e: Enc, attr: u32, index: u32) {
+    put_header(mut e, ATTRIBUTE, attr)
+    put_int(mut e, 5, index.to_u64())
+}
+
+/// The decompiler's own `stack` space, which has no index of the client's.
+pub fn Enc.stack_space(mut e: Enc, attr: u32) {
+    put_header(mut e, ATTRIBUTE, attr)
+    e.b.push_byte(0x60)
+}
+
+pub fn Enc.text(mut e: Enc, attr: u32, v: str) {
+    put_header(mut e, ATTRIBUTE, attr)
+    put_int(mut e, 7, v.len())
+    let bytes: [u8] = v
+    for c in bytes {
+        // A NUL would end the protocol burst early; names never carry one.
+        e.b.push_byte(if c == 0 { '?' } else { c })
+    }
+}
+
+/// A sequential reader. Every attribute must be consumed by exactly one `read_*` or `skip`.
+pub struct Dec {
+    data: Vec<u8>
+    at: u64
+}
+
+pub fn Dec.new(move data: Vec<u8>) -> Dec { Dec { data, at: 0 } }
+
+priv fn take(mut d: Dec) -> u8 fails { Fail } {
+    if d.at >= d.data.len() {
+        fail Fail { what: "packed stream ended early" }
+    }
+    let c: u8 = d.data[d.at]
+    d.at += 1
+    c
+}
+
+priv fn header_id(mut d: Dec, h: u8) -> u32 fails { Fail } {
+    let id: u32 = (h & 0x1f).to_u32()
+    if (h & 0x20) != 0 {
+        (id << 7) | (take(mut d)? & 0x7f).to_u32()
+    } else {
+        id
+    }
+}
+
+/// The id of the element starting here, or 0 when the next record is not an element start.
+pub fn Dec.peek(d: Dec) -> u32 {
+    if d.at >= d.data.len() { return 0 }
+    let h: u8 = d.data[d.at]
+    if (h & 0xc0) != ELEMENT_START { return 0 }
+    let id: u32 = (h & 0x1f).to_u32()
+    if (h & 0x20) != 0 && d.at + 1 < d.data.len() {
+        (id << 7) | (d.data[d.at + 1] & 0x7f).to_u32()
+    } else {
+        id
+    }
+}
+
+pub fn Dec.open(mut d: Dec) -> u32 fails { Fail } {
+    let h: u8 = take(mut d)?
+    if (h & 0xc0) != ELEMENT_START {
+        fail Fail { what: "packed stream: expected an element at byte ${d.at - 1}" }
+    }
+    header_id(mut d, h)?
+}
+
+pub fn Dec.expect(mut d: Dec, id: u32) fails { Fail } {
+    let got: u32 = d.open()?
+    if got != id {
+        fail Fail { what: "packed stream: expected element $id, found $got" }
+    }
+}
+
+pub fn Dec.close(mut d: Dec) fails { Fail } {
+    let h: u8 = take(mut d)?
+    if (h & 0xc0) != ELEMENT_END {
+        fail Fail { what: "packed stream: expected an element end at byte ${d.at - 1}" }
+    }
+    let _ = header_id(mut d, h)?
+}
+
+/// The next attribute's id, consuming its header; 0 when the element has no more.
+pub fn Dec.attr(mut d: Dec) -> u32 fails { Fail } {
+    if d.at >= d.data.len() { return 0 }
+    let h: u8 = d.data[d.at]
+    if (h & 0xc0) != ATTRIBUTE { return 0 }
+    d.at += 1
+    header_id(mut d, h)?
+}
+
+priv fn raw_int(mut d: Dec, groups: u8) -> u64 fails { Fail } {
+    let v: u64 = 0
+    for _ in 0..groups {
+        v = (v << 7) | (take(mut d)? & 0x7f).to_u64()
+    }
+    v
+}
+
+/// Reads any numeric, boolean or space attribute as raw bits (negative integers wrap).
+pub fn Dec.read_uint(mut d: Dec) -> u64 fails { Fail } {
+    let t: u8 = take(mut d)?
+    let kind: u8 = t >> 4
+    if kind == 1 { return (t & 0xf).to_u64() }
+    if kind == 6 { return (t & 0xf).to_u64() }
+    if kind == 7 {
+        fail Fail { what: "packed stream: expected a number, found a string" }
+    }
+    let v: u64 = raw_int(mut d, t & 0xf)?
+    if kind == 3 { 0u64.wrapping_sub(v) } else { v }
+}
+
+pub fn Dec.read_int(mut d: Dec) -> i64 fails { Fail } { d.read_uint()?.to_i64() }
+
+pub fn Dec.read_bool(mut d: Dec) -> bool fails { Fail } { d.read_uint()? != 0 }
+
+pub fn Dec.read_text(mut d: Dec) -> str fails { Fail, std.Malformed } {
+    let t: u8 = take(mut d)?
+    if (t >> 4) != 7 {
+        fail Fail { what: "packed stream: expected a string attribute" }
+    }
+    let n: u64 = raw_int(mut d, t & 0xf)?
+    if d.at + n > d.data.len() {
+        fail Fail { what: "packed stream: string runs past the end" }
+    }
+    let view: [u8] = d.data.view_of()[d.at..d.at + n]
+    d.at += n
+    std.text.from_utf8_lossy(view)
+}
+
+pub fn Dec.skip_value(mut d: Dec) fails { Fail } {
+    let t: u8 = take(mut d)?
+    let kind: u8 = t >> 4
+    if kind == 1 || kind == 6 { return }
+    let n: u64 = raw_int(mut d, t & 0xf)?
+    if kind == 7 {
+        d.at += n
+    }
+}
+
+/// Skips the element starting here, with everything inside it.
+pub fn Dec.skip_element(mut d: Dec) fails { Fail } {
+    let _ = d.open()?
+    let depth: u32 = 1
+    while depth > 0 {
+        if d.at >= d.data.len() {
+            fail Fail { what: "packed stream ended inside an element" }
+        }
+        let h: u8 = d.data[d.at]
+        if (h & 0xc0) == ATTRIBUTE {
+            let _ = d.attr()?
+            d.skip_value()?
+        } else if (h & 0xc0) == ELEMENT_START {
+            let _ = d.open()?
+            depth += 1
+        } else {
+            d.close()?
+            depth -= 1
+        }
+    }
+}

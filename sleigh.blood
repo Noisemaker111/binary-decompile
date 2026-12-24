@@ -1,0 +1,847 @@
+namespace binary_decompile
+
+// The SLEIGH runtime (sleigh.cc, context.cc, slghsymbol.cc, semantics.cc): decode one x86-64
+// instruction against the compiled spec, print it, and expand it to p-code.
+
+pub const OPC_LOAD: u8 = 2
+pub const OPC_STORE: u8 = 3
+pub const OPC_INT_ADD: u8 = 19
+
+const MAX_INSTRUCTION: u32 = 16
+const MAX_STATES: u64 = 256
+
+@derive(Copy)
+pub struct Hand {
+    space: u32 = 0
+    size: u32 = 0
+    offset_space: u32 = 0xffff_ffff
+    offset: u64 = 0
+    offset_size: u32 = 0
+    temp_space: u32 = 0
+    temp_offset: u64 = 0
+}
+
+@derive(Copy)
+pub struct State {
+    ct: u32 = 0xffff_ffff
+    parent: u32 = 0xffff_ffff
+    offset: u32 = 0
+    length: u32 = 0
+    kids: u32 = 0
+    hand: Hand
+}
+
+/// One decoded instruction.
+pub struct Insn {
+    states: Vec<State>
+    kids: Vec<u32>
+    buf: Vec<u8>
+    ctx: Vec<u32>
+    addr: u64 = 0
+    length: u32 = 0
+}
+
+pub struct Sleigh {
+    sla: Sla
+    context: Vec<u32>
+    regs: Map<str, u32>
+    userops: Vec<str>
+}
+
+/// `defaults` are the processor spec's context settings (name, value).
+pub fn Sleigh.new(move sla: Sla, defaults: [(str, u32)]) -> Sleigh fails { Fail } {
+    let context: Vec<u32> = []
+    let regs: Map<str, u32> = Map.new()
+    let userops: Vec<str> = []
+    for i in 0..sla.syms.len() {
+        let sym: Sym = sla.syms[i]
+        if sym.kind == SYM_CONTEXT {
+            let field: Expr = sla.exprs[sym.patval.to_u64()]
+            while context.len() <= (field.bitstart / 32).to_u64() {
+                context.push(0)
+            }
+        } else if sym.kind == SYM_VARNODE {
+            regs.insert(sla.names[i].clone(), i.to_u32())
+        } else if sym.kind == SYM_USEROP {
+            while userops.len() <= sym.index.to_u64() {
+                userops.push("")
+            }
+            userops[sym.index.to_u64()] = sla.names[i].clone()
+        }
+    }
+    for d in defaults {
+        let found: bool = false
+        for i in 0..sla.syms.len() {
+            let sym: Sym = sla.syms[i]
+            if sym.kind == SYM_CONTEXT && sla.names[i] == d.0 {
+                let field: Expr = sla.exprs[sym.patval.to_u64()]
+                let word: u64 = (field.bitstart / 32).to_u64()
+                let startbit: u32 = field.bitstart % 32
+                let shift: u32 = 31 - (field.bitend % 32)
+                let mask: u32 = std.u32.MAX >> (startbit + shift)
+                context[word] = (context[word] & ~(mask << shift)) | ((d.1 & mask) << shift)
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail Fail { what: "spec has no context variable ${d.0}" }
+        }
+    }
+    Sleigh { sla, context, regs, userops }
+}
+
+pub fn Insn.new() -> Insn {
+    let buf: Vec<u8> = []
+    for _ in 0..16 {
+        buf.push(0)
+    }
+    Insn { states: [], kids: [], buf, ctx: [] }
+}
+
+pub fn Sleigh.mask_of(size: u32) -> u64 {
+    if size >= 8 { std.u64.MAX } else { (1u64 << (size * 8).to_u64()) - 1 }
+}
+
+priv fn wrap(s: Sleigh, space: u32, off: u64) -> u64 {
+    off & Sleigh.mask_of(s.sla.spaces[space.to_u64()].size)
+}
+
+priv fn kid(x: Insn, at: u32, index: u32) -> u32 {
+    x.kids[(x.states[at.to_u64()].kids + index).to_u64()]
+}
+
+priv fn operand_sym(s: Sleigh, ct: u32, index: u32) -> Sym {
+    let c: Ctor = s.sla.ctors[ct.to_u64()]
+    s.sla.syms[s.sla.operand_ids[(c.op_start + index).to_u64()].to_u64()]
+}
+
+priv fn insn_bytes(x: Insn, start: u32, size: u32) -> u32 fails { Fail } {
+    if start >= MAX_INSTRUCTION {
+        fail Fail { what: "instruction at 0x${hex(x.addr)} needs more than 16 bytes" }
+    }
+    let res: u32 = 0
+    for i in 0..size {
+        let at: u32 = start + i
+        let c: u8 = if at < MAX_INSTRUCTION { x.buf[at.to_u64()] } else { 0 }
+        res = (res << 8) | c.to_u32()
+    }
+    res
+}
+
+priv fn insn_bits(x: Insn, offset: u32, startbit: u32, size: u32) -> u32 fails { Fail } {
+    let off: u32 = offset + startbit / 8
+    let bit: u32 = startbit % 8
+    let bytes: u32 = (bit + size - 1) / 8 + 1
+    let res: u32 = insn_bytes(x, off, bytes)?
+    res <<= 8 * (4 - bytes) + bit
+    res >>= 32 - size
+    res
+}
+
+priv fn context_bytes(x: Insn, start: u32, size: u32) -> u32 {
+    let word: u64 = (start / 4).to_u64()
+    let off: u32 = start % 4
+    let res: u32 = x.ctx[word]
+    res <<= off * 8
+    res >>= (4 - size) * 8
+    if size + off > 4 && word + 1 < x.ctx.len() {
+        let remaining: u32 = size + off - 4
+        res |= x.ctx[word + 1] >> ((4 - remaining) * 8)
+    }
+    res
+}
+
+priv fn context_bits(x: Insn, startbit: u32, size: u32) -> u32 {
+    let word: u64 = (startbit / 32).to_u64()
+    let off: u32 = startbit % 32
+    let res: u32 = x.ctx[word]
+    res <<= off
+    res >>= 32 - size
+    if size + off > 32 && word + 1 < x.ctx.len() {
+        let remaining: u32 = size + off - 32
+        res |= x.ctx[word + 1] >> (32 - remaining)
+    }
+    res
+}
+
+priv fn extend(v: i64, bit: u32, signed: bool) -> i64 {
+    let sh: u32 = 63 - bit
+    if signed {
+        (v << sh.to_i64()) >> sh.to_i64()
+    } else {
+        ((v.to_u64() << sh.to_u64()) >> sh.to_u64()).to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn eval(s: Sleigh, mut x: Insn, expr: u32, at: u32) -> i64 fails { Fail } {
+    let e: Expr = s.sla.exprs[expr.to_u64()]
+    if e.kind == EX_TOKEN {
+        let off: u32 = x.states[at.to_u64()].offset
+        let size: u32 = e.byteend - e.bytestart + 1
+        let res: u64 = 0
+        let start: u32 = e.bytestart
+        let left: u32 = size
+        while left > 0 {
+            let n: u32 = if left >= 4 { 4 } else { left }
+            res = (res << (8 * n).to_u64()) | insn_bytes(x, off + start, n)?.to_u64()
+            start += n
+            left -= n
+        }
+        if !e.big {
+            let swapped: u64 = 0
+            for i in 0..size {
+                swapped = (swapped << 8) | ((res >> (8 * i).to_u64()) & 0xff)
+            }
+            res = swapped
+        }
+        let v: i64 = res.to_i64() >> e.shift.to_i64()
+        extend(v, e.bitend - e.bitstart, e.signed)
+    } else if e.kind == EX_CONTEXT {
+        let res: u64 = 0
+        let start: u32 = e.bytestart
+        let left: u32 = e.byteend - e.bytestart + 1
+        while left > 0 {
+            let n: u32 = if left >= 4 { 4 } else { left }
+            res = (res << (8 * n).to_u64()) | context_bytes(x, start, n).to_u64()
+            start += n
+            left -= n
+        }
+        let v: i64 = res.to_i64() >> e.shift.to_i64()
+        extend(v, e.bitend - e.bitstart, e.signed)
+    } else if e.kind == EX_CONST {
+        e.value
+    } else if e.kind == EX_OPERAND {
+        operand_value(s, mut x, e, at)?
+    } else if e.kind == EX_START {
+        x.addr.to_i64()
+    } else if e.kind == EX_END {
+        (x.addr + x.length.to_u64()).to_i64()
+    } else if e.kind == EX_NEG {
+        0 - eval(s, mut x, e.a, at)?
+    } else if e.kind == EX_NOT {
+        ~eval(s, mut x, e.a, at)?
+    } else if e.kind == EX_NEXT2 {
+        fail Fail { what: "inst_next2 is not supported" }
+    } else {
+        let l: i64 = eval(s, mut x, e.a, at)?
+        let r: i64 = eval(s, mut x, e.b, at)?
+        if e.kind == EX_PLUS {
+            l + r
+        } else if e.kind == EX_SUB {
+            l - r
+        } else if e.kind == EX_MULT {
+            l * r
+        } else if e.kind == EX_LSHIFT {
+            l << r
+        } else if e.kind == EX_RSHIFT {
+            l >> r
+        } else if e.kind == EX_AND {
+            l & r
+        } else if e.kind == EX_OR {
+            l | r
+        } else if e.kind == EX_XOR {
+            l ^ r
+        } else {
+            if r == 0 {
+                fail Fail { what: "spec divided by zero at 0x${hex(x.addr)}" }
+            }
+            l / r
+        }
+    }
+}
+
+/// An operand used inside another expression (OperandValue::getValue).
+priv fn operand_value(s: Sleigh, mut x: Insn, e: Expr, at: u32) -> i64 fails { Fail } {
+    let target: u32 = s.sla.syms[e.a.to_u64()].start + e.b
+    let pt: u32 = at
+    let found: bool = false
+    loop {
+        if x.states[pt.to_u64()].ct == target {
+            found = true
+            break
+        }
+        let parent: u32 = x.states[pt.to_u64()].parent
+        if parent == NONE { break }
+        pt = parent
+    }
+    let index: u32 = e.bitstart
+    let sym: Sym = operand_sym(s, target, index)
+    let temp: State = if found {
+        let base: State = x.states[pt.to_u64()]
+        let off: u32 = if sym.offsetbase < 0 {
+            base.offset + sym.reloffset
+        } else {
+            x.states[kid(x, pt, index).to_u64()].offset
+        }
+        State { ct: target, offset: off, length: base.length, hand: Hand {} }
+    } else {
+        let here: State = x.states[at.to_u64()]
+        State { ct: here.ct, parent: here.parent, offset: here.offset, length: here.length, kids: here.kids, hand: Hand {} }
+    }
+    let expr: u32 = sym.defexp
+    if expr == NONE {
+        if sym.triple == NONE { return 0 }
+        let t: Sym = s.sla.syms[sym.triple.to_u64()]
+        if t.kind == SYM_START { return x.addr.to_i64() }
+        if t.kind == SYM_END { return (x.addr + x.length.to_u64()).to_i64() }
+        if t.patval == NONE { return 0 }
+        expr = t.patval
+    }
+    x.states.push(temp)
+    let n: u32 = x.states.len().to_u32() - 1
+    let v: i64 = eval(s, mut x, expr, n)?
+    x.states.truncate(n.to_u64())
+    v
+}
+
+priv fn block_matches(s: Sleigh, x: Insn, b: Block, offset: u32, context: bool) -> bool fails { Fail } {
+    if b.nonzero <= 0 { return b.nonzero == 0 }
+    let off: u32 = b.offset
+    for i in 0..b.count {
+        let data: u32 = if context { context_bytes(x, off, 4) } else { insn_bytes(x, offset + off, 4)? }
+        if (s.sla.masks[(b.start + i).to_u64()] & data) != s.sla.vals[(b.start + i).to_u64()] { return false }
+        off += 4
+    }
+    true
+}
+
+priv fn resolve_table(s: Sleigh, x: Insn, table: u32, at: u32) -> u32 fails { Fail } {
+    let n: u32 = s.sla.syms[table.to_u64()].root
+    let offset: u32 = x.states[at.to_u64()].offset
+    loop {
+        let node: Node = s.sla.nodes[n.to_u64()]
+        if node.bitsize == 0 {
+            for i in 0..node.pair_count {
+                let pair: Pair = s.sla.pairs[(node.pair_start + i).to_u64()]
+                let p: Pattern = s.sla.pats[pair.pat.to_u64()]
+                if p.has_ins && !block_matches(s, x, p.ins, offset, false)? { continue }
+                if p.has_ctx && !block_matches(s, x, p.ctx, offset, true)? { continue }
+                return pair.ctor
+            }
+            fail Fail { what: "bytes at 0x${hex(x.addr)} are not a valid x86-64 instruction" }
+        }
+        let val: u32 = if node.context {
+            context_bits(x, node.startbit, node.bitsize)
+        } else {
+            insn_bits(x, offset, node.startbit, node.bitsize)?
+        }
+        n = s.sla.node_children[(node.child_start + val).to_u64()]
+    }
+}
+
+priv fn table_index(s: Sleigh, mut x: Insn, sym: Sym, at: u32) -> u64 fails { Fail } {
+    let v: i64 = eval(s, mut x, sym.patval, at)?
+    if v < 0 || v.to_u64() >= sym.count.to_u64() {
+        fail Fail { what: "no register entry for the instruction at 0x${hex(x.addr)}" }
+    }
+    sym.start.to_u64() + v.to_u64()
+}
+
+priv fn descend(s: Sleigh, mut x: Insn, at: u32, ct: u32) fails { Fail } {
+    x.states[at.to_u64()].ct = ct
+    let c: Ctor = s.sla.ctors[ct.to_u64()]
+    for i in 0..c.ctx_count {
+        let op: CtxOp = s.sla.ctxops[(c.ctx_start + i).to_u64()]
+        if op.commit {
+            fail Fail { what: "globalset context commits are not supported" }
+        }
+        let val: u32 = eval(s, mut x, op.expr, at)?.to_u32() << op.shift
+        let word: u64 = op.num.to_u64()
+        x.ctx[word] = (x.ctx[word] & ~op.mask) | (op.mask & val)
+    }
+    let kids_start: u32 = x.kids.len().to_u32()
+    x.states[at.to_u64()].kids = kids_start
+    for _ in 0..c.op_count {
+        x.kids.push(NONE)
+    }
+    for i in 0..c.op_count {
+        let sym: Sym = operand_sym(s, ct, i)
+        let base: u32 = if sym.offsetbase < 0 {
+            x.states[at.to_u64()].offset
+        } else {
+            let k: State = x.states[kid(x, at, sym.offsetbase.to_u64().to_u32()).to_u64()]
+            k.offset + k.length
+        }
+        if x.states.len() >= MAX_STATES {
+            fail Fail { what: "instruction at 0x${hex(x.addr)} nests too deeply" }
+        }
+        x.states.push(State { parent: at, offset: base + sym.reloffset, hand: Hand {} })
+        let child: u32 = x.states.len().to_u32() - 1
+        x.kids[(kids_start + i).to_u64()] = child
+        if sym.triple != NONE {
+            let t: Sym = s.sla.syms[sym.triple.to_u64()]
+            if t.kind == SYM_SUBTABLE {
+                let sub: u32 = resolve_table(s, x, sym.triple, child)?
+                descend(s, mut x, child, sub)?
+                continue
+            }
+            if t.kind == SYM_VALUEMAP || t.kind == SYM_NAME || t.kind == SYM_VARLIST {
+                let slot: u64 = table_index(s, mut x, t, child)?
+                if (t.kind == SYM_NAME && s.sla.name_table[slot] == "\t") || (t.kind == SYM_VARLIST && s.sla.var_list[slot] == NONE) {
+                    fail Fail { what: "invalid register field in the instruction at 0x${hex(x.addr)}" }
+                }
+            }
+        }
+        x.states[child.to_u64()].length = sym.minlen
+    }
+    let here: u32 = x.states[at.to_u64()].offset
+    let length: u32 = c.minlen + here
+    for i in 0..c.op_count {
+        let k: State = x.states[kid(x, at, i).to_u64()]
+        if k.length + k.offset > length {
+            length = k.length + k.offset
+        }
+    }
+    x.states[at.to_u64()].length = length - here
+}
+
+/// Decode the instruction at `addr` from up to 16 bytes (shorter input is zero-filled, and an
+/// instruction that would use the fill is refused).
+pub fn Sleigh.decode(s: Sleigh, mut x: Insn, addr: u64, bytes: [u8]) fails { Fail } {
+    x.addr = addr
+    x.length = 0
+    x.states.truncate(0)
+    x.kids.truncate(0)
+    x.ctx.truncate(0)
+    for w in s.context {
+        x.ctx.push(w)
+    }
+    for i in 0u64..16u64 {
+        x.buf[i] = if i < bytes.len() { bytes[i] } else { 0 }
+    }
+    x.states.push(State { hand: Hand {} })
+    let ct: u32 = resolve_table(s, x, s.sla.root, 0)?
+    descend(s, mut x, 0, ct)?
+    x.length = x.states[0].length
+    if x.length.to_u64() > bytes.len() {
+        fail Fail { what: "instruction at 0x${hex(addr)} runs past the end of its section" }
+    }
+}
+
+priv fn const_hand(v: u64) -> Hand { Hand { space: 0, offset: v } }
+
+priv fn varnode_hand(s: Sleigh, id: u32) -> Hand {
+    let sym: Sym = s.sla.syms[id.to_u64()]
+    Hand { space: sym.space, offset: sym.off, size: sym.size }
+}
+
+priv fn symbol_hand(s: Sleigh, mut x: Insn, id: u32, at: u32) -> Hand fails { Fail } {
+    let sym: Sym = s.sla.syms[id.to_u64()]
+    let space: u32 = s.sla.default_space
+    let addr_size: u32 = s.sla.spaces[space.to_u64()].size
+    if sym.kind == SYM_VARNODE {
+        varnode_hand(s, id)
+    } else if sym.kind == SYM_VARLIST {
+        let slot: u64 = table_index(s, mut x, sym, at)?
+        varnode_hand(s, s.sla.var_list[slot])
+    } else if sym.kind == SYM_VALUEMAP {
+        let slot: u64 = table_index(s, mut x, sym, at)?
+        const_hand(s.sla.map_values[slot].to_u64())
+    } else if sym.kind == SYM_START {
+        Hand { space, offset: x.addr, size: addr_size }
+    } else if sym.kind == SYM_END {
+        Hand { space, offset: x.addr + x.length.to_u64(), size: addr_size }
+    } else if sym.kind == SYM_EPSILON {
+        const_hand(0)
+    } else if sym.kind == SYM_VALUE || sym.kind == SYM_CONTEXT || sym.kind == SYM_NAME {
+        const_hand(eval(s, mut x, sym.patval, at)?.to_u64())
+    } else {
+        fail Fail { what: "symbol kind ${sym.kind} is not a usable operand" }
+    }
+}
+
+priv fn handle_of(x: Insn, at: u32, index: u32) -> Hand {
+    x.states[kid(x, at, index).to_u64()].hand
+}
+
+@overflow(wrap)
+priv fn fix(s: Sleigh, x: Insn, c: Ct, at: u32) -> u64 fails { Fail } {
+    if c.kind == CT_REAL || c.kind == CT_RELATIVE || c.kind == CT_SPACEID {
+        c.value
+    } else if c.kind == CT_HANDLE {
+        let h: Hand = handle_of(x, at, c.handle)
+        if c.sel == V_SPACE {
+            if h.offset_space == NONE { h.space.to_u64() } else { h.temp_space.to_u64() }
+        } else if c.sel == V_OFFSET {
+            if h.offset_space == NONE { h.offset } else { h.temp_offset }
+        } else if c.sel == V_SIZE {
+            h.size.to_u64()
+        } else {
+            if h.space != 0 {
+                if h.offset_space == NONE { h.offset + (c.value & 0xffff) } else { h.temp_offset + (c.value & 0xffff) }
+            } else {
+                let v: u64 = if h.offset_space == NONE { h.offset } else { h.temp_offset }
+                v >> (8 * (c.value >> 16))
+            }
+        }
+    } else if c.kind == CT_START {
+        x.addr
+    } else if c.kind == CT_NEXT {
+        x.addr + x.length.to_u64()
+    } else if c.kind == CT_CURSPACE {
+        s.sla.default_space.to_u64()
+    } else if c.kind == CT_CURSPACE_SIZE {
+        s.sla.spaces[s.sla.default_space.to_u64()].size.to_u64()
+    } else {
+        fail Fail { what: "unsupported p-code constant (inst_next2 or a flow override) at 0x${hex(x.addr)}" }
+    }
+}
+
+priv fn fix_space(s: Sleigh, x: Insn, c: Ct, at: u32) -> u32 fails { Fail } {
+    if c.kind == CT_CURSPACE {
+        s.sla.default_space
+    } else if c.kind == CT_HANDLE && c.sel == V_SPACE {
+        let h: Hand = handle_of(x, at, c.handle)
+        if h.offset_space == NONE { h.space } else { h.temp_space }
+    } else if c.kind == CT_SPACEID {
+        c.value.to_u32()
+    } else {
+        fail Fail { what: "spec constant is not an address space at 0x${hex(x.addr)}" }
+    }
+}
+
+/// HandleTpl::fix: the value a constructor exports.
+priv fn export_hand(s: Sleigh, x: Insn, t: HandleT, at: u32) -> Hand fails { Fail } {
+    let h: Hand = Hand {}
+    if t.ptrspace.kind == CT_REAL {
+        if t.space.kind == CT_HANDLE && t.space.sel == V_SPACE {
+            h.space = handle_of(x, at, t.space.handle).space
+        } else {
+            h.space = fix_space(s, x, t.space, at)?
+        }
+        h.size = fix(s, x, t.size, at)?.to_u32()
+        if t.ptroffset.kind == CT_HANDLE {
+            let o: Hand = handle_of(x, at, t.ptroffset.handle)
+            h.offset_space = o.offset_space
+            h.offset = o.offset
+            h.offset_size = o.offset_size
+            h.temp_space = o.temp_space
+            h.temp_offset = o.temp_offset
+        } else {
+            h.offset = wrap(s, h.space, fix(s, x, t.ptroffset, at)?)
+        }
+    } else {
+        h.space = fix_space(s, x, t.space, at)?
+        h.size = fix(s, x, t.size, at)?.to_u32()
+        h.offset = fix(s, x, t.ptroffset, at)?
+        h.offset_space = fix_space(s, x, t.ptrspace, at)?
+        if h.offset_space == 0 {
+            h.offset_space = NONE
+            h.offset = wrap(s, h.space, h.offset * s.sla.spaces[h.space.to_u64()].wordsize.to_u64())
+        } else {
+            h.offset_size = fix(s, x, t.ptrsize, at)?.to_u32()
+            h.temp_space = fix_space(s, x, t.temp_space, at)?
+            h.temp_offset = fix(s, x, t.temp_offset, at)?
+        }
+    }
+    h
+}
+
+priv fn handles(s: Sleigh, mut x: Insn, at: u32) fails { Fail } {
+    let ct: u32 = x.states[at.to_u64()].ct
+    let c: Ctor = s.sla.ctors[ct.to_u64()]
+    for i in 0..c.op_count {
+        let sym: Sym = operand_sym(s, ct, i)
+        let child: u32 = kid(x, at, i)
+        if sym.triple != NONE {
+            if s.sla.syms[sym.triple.to_u64()].kind == SYM_SUBTABLE {
+                handles(s, mut x, child)?
+            } else {
+                let h: Hand = symbol_hand(s, mut x, sym.triple, child)?
+                x.states[child.to_u64()].hand = h
+            }
+        } else {
+            let v: i64 = eval(s, mut x, sym.defexp, child)?
+            x.states[child.to_u64()].hand = const_hand(v.to_u64())
+        }
+    }
+    if c.templ != NONE {
+        let t: Tpl = s.sla.tpls[c.templ.to_u64()]
+        if t.result != NONE {
+            let h: Hand = export_hand(s, x, s.sla.handles[t.result.to_u64()], at)?
+            x.states[at.to_u64()].hand = h
+        }
+    }
+}
+
+// ---- Printing ----
+
+priv fn push_signed_hex(mut out: str, v: i64) {
+    if v >= 0 {
+        out.push("0x")
+        push_hex(mut out, v.to_u64())
+    } else {
+        out.push("-0x")
+        push_hex(mut out, 0u64.wrapping_sub(v.to_u64()))
+    }
+}
+
+priv fn print_operand(s: Sleigh, mut x: Insn, at: u32, index: u32, mut out: str) fails { Fail } {
+    let sym: Sym = operand_sym(s, x.states[at.to_u64()].ct, index)
+    let child: u32 = kid(x, at, index)
+    if sym.triple == NONE {
+        push_signed_hex(mut out, eval(s, mut x, sym.defexp, child)?)
+        return
+    }
+    let t: Sym = s.sla.syms[sym.triple.to_u64()]
+    if t.kind == SYM_SUBTABLE {
+        print_pieces(s, mut x, child, 0, s.sla.ctors[x.states[child.to_u64()].ct.to_u64()].piece_count, mut out)?
+    } else if t.kind == SYM_VARNODE {
+        out.push(s.sla.names[sym.triple.to_u64()])
+    } else if t.kind == SYM_VARLIST {
+        let slot: u64 = table_index(s, mut x, t, child)?
+        out.push(s.sla.names[s.sla.var_list[slot].to_u64()])
+    } else if t.kind == SYM_NAME {
+        let slot: u64 = table_index(s, mut x, t, child)?
+        out.push(s.sla.name_table[slot])
+    } else if t.kind == SYM_VALUEMAP {
+        let slot: u64 = table_index(s, mut x, t, child)?
+        push_signed_hex(mut out, s.sla.map_values[slot])
+    } else if t.kind == SYM_VALUE || t.kind == SYM_CONTEXT {
+        push_signed_hex(mut out, eval(s, mut x, t.patval, child)?)
+    } else if t.kind == SYM_START {
+        push_signed_hex(mut out, x.addr.to_i64())
+    } else if t.kind == SYM_END {
+        push_signed_hex(mut out, (x.addr + x.length.to_u64()).to_i64())
+    } else if t.kind == SYM_EPSILON {
+        out.push("0")
+    } else {
+        fail Fail { what: "cannot print symbol kind ${t.kind}" }
+    }
+}
+
+priv fn print_pieces(s: Sleigh, mut x: Insn, at: u32, from: u32, to: u32, mut out: str) fails { Fail } {
+    let c: Ctor = s.sla.ctors[x.states[at.to_u64()].ct.to_u64()]
+    for i in from..to {
+        let n: u64 = (c.piece_start + i).to_u64()
+        let operand: u32 = s.sla.pieces[n].operand
+        if operand == NONE {
+            out.push(s.sla.pieces[n].text)
+        } else {
+            print_operand(s, mut x, at, operand, mut out)?
+        }
+    }
+}
+
+/// The mnemonic (`part` 0) or the operand text (`part` 1) of the decoded instruction.
+priv fn print_part(s: Sleigh, mut x: Insn, at: u32, part: u8, mut out: str) fails { Fail } {
+    let ct: u32 = x.states[at.to_u64()].ct
+    let c: Ctor = s.sla.ctors[ct.to_u64()]
+    if c.flowthru != NONE {
+        let sym: Sym = operand_sym(s, ct, c.flowthru)
+        if sym.triple != NONE && s.sla.syms[sym.triple.to_u64()].kind == SYM_SUBTABLE {
+            print_part(s, mut x, kid(x, at, c.flowthru), part, mut out)?
+            return
+        }
+    }
+    if part == 0 {
+        let end: u32 = if c.first_ws < 0 { c.piece_count } else { c.first_ws.to_u64().to_u32() }
+        print_pieces(s, mut x, at, 0, end, mut out)?
+    } else if c.first_ws >= 0 {
+        print_pieces(s, mut x, at, c.first_ws.to_u64().to_u32() + 1, c.piece_count, mut out)?
+    }
+}
+
+/// Assembly text of the last decoded instruction, e.g. `MOV qword ptr [RSP + 0x10],RDX`.
+pub fn Sleigh.text(s: Sleigh, mut x: Insn) -> str fails { Fail } {
+    let out: str = ""
+    print_part(s, mut x, 0, 0, mut out)?
+    let body: str = ""
+    print_part(s, mut x, 0, 1, mut body)?
+    if body.len() > 0 {
+        out.push(" ")
+        out.push(body)
+    }
+    out
+}
+
+// ---- P-code ----
+
+@derive(Copy)
+pub struct VData {
+    space: u32 = 0
+    offset: u64 = 0
+    size: u32 = 0
+}
+
+@derive(Copy)
+pub struct POp {
+    opc: u8
+    has_out: bool
+    out: VData
+    in_start: u32
+    in_count: u32
+}
+
+@derive(Copy)
+pub struct LabelRef {
+    var: u32
+    calling: u32
+}
+
+pub struct Pcode {
+    ops: Vec<POp>
+    vars: Vec<VData>
+    labels: Vec<u64>
+    refs: Vec<LabelRef>
+    labelbase: u32 = 0
+    labelcount: u32 = 0
+    unique_off: u64 = 0
+}
+
+pub fn Pcode.new() -> Pcode { Pcode { ops: [], vars: [], labels: [], refs: [] } }
+
+priv fn location(s: Sleigh, x: Insn, unique_off: u64, v: Vt, at: u32) -> VData fails { Fail } {
+    let space: u32 = fix_space(s, x, v.space, at)?
+    let size: u32 = fix(s, x, v.size, at)?.to_u32()
+    let off: u64 = fix(s, x, v.offset, at)?
+    if space == 0 {
+        off &= Sleigh.mask_of(size)
+    } else if space == s.sla.unique_space {
+        off |= unique_off
+    } else {
+        off = wrap(s, space, off)
+    }
+    VData { space, offset: off, size }
+}
+
+priv fn is_dynamic(x: Insn, v: Vt, at: u32) -> bool {
+    v.offset.kind == CT_HANDLE && handle_of(x, at, v.offset.handle).offset_space != NONE
+}
+
+priv fn pointer(s: Sleigh, unique_off: u64, h: Hand) -> VData {
+    let off: u64 = h.offset
+    if h.offset_space == 0 {
+        off &= Sleigh.mask_of(h.offset_size)
+    } else if h.offset_space == s.sla.unique_space {
+        off |= unique_off
+    } else {
+        off = wrap(s, h.offset_space, off)
+    }
+    VData { space: h.offset_space, offset: off, size: h.offset_size }
+}
+
+/// A truncated dynamic operand needs its pointer advanced first (generatePointerAdd).
+priv fn pointer_add(s: Sleigh, mut p: Pcode, op: u64, v: Vt) {
+    let plus: u64 = v.offset.value & 0xffff
+    if plus == 0 { return }
+    let next: POp = p.ops[op]
+    p.ops.push(next)
+    let base: VData = p.vars[(next.in_start + 1).to_u64()]
+    let params: u32 = p.vars.len().to_u32()
+    p.vars.push(base)
+    p.vars.push(VData { space: 0, offset: plus, size: base.size })
+    let temp: VData = VData { space: s.sla.unique_space, offset: s.sla.uniqbase + 0x100, size: base.size }
+    p.vars[(next.in_start + 1).to_u64()] = temp
+    p.ops[op] = POp { opc: OPC_INT_ADD, has_out: true, out: temp, in_start: params, in_count: 2 }
+}
+
+priv fn memory_vars(s: Sleigh, x: Insn, mut p: Pcode, v: Vt, at: u32) -> u32 {
+    let h: Hand = handle_of(x, at, v.offset.handle)
+    let start: u32 = p.vars.len().to_u32()
+    p.vars.push(VData { space: 0, offset: h.space.to_u64(), size: 8 })
+    p.vars.push(pointer(s, p.unique_off, h))
+    start
+}
+
+priv fn dump(s: Sleigh, x: Insn, mut p: Pcode, op: OpT, at: u32) fails { Fail } {
+    let n: u32 = op.in_count
+    let first: u32 = p.vars.len().to_u32()
+    for _ in 0..n {
+        p.vars.push(VData {})
+    }
+    let relative: bool = false
+    for i in 0..n {
+        let v: Vt = s.sla.vts[(op.in_start + i).to_u64()]
+        if i == 0 { relative = v.offset.kind == CT_RELATIVE }
+        let value: VData = location(s, x, p.unique_off, v, at)?
+        p.vars[(first + i).to_u64()] = value
+        if is_dynamic(x, v, at) {
+            let load: u32 = memory_vars(s, x, mut p, v, at)
+            p.ops.push(POp { opc: OPC_LOAD, has_out: true, out: value, in_start: load, in_count: 2 })
+            if v.offset.sel == V_OFFSET_PLUS {
+                pointer_add(s, mut p, p.ops.len() - 1, v)
+            }
+        }
+    }
+    if relative {
+        p.vars[first.to_u64()].offset += p.labelbase.to_u64()
+        p.refs.push(LabelRef { var: first, calling: p.ops.len().to_u32() })
+    }
+    let main: u64 = p.ops.len()
+    p.ops.push(POp { opc: op.opc, has_out: false, out: VData {}, in_start: first, in_count: n })
+    if op.has_out {
+        let out: Vt = op.out
+        let value: VData = location(s, x, p.unique_off, out, at)?
+        p.ops[main].has_out = true
+        p.ops[main].out = value
+        if is_dynamic(x, out, at) {
+            let store: u32 = memory_vars(s, x, mut p, out, at)
+            p.vars.push(value)
+            p.ops.push(POp { opc: OPC_STORE, has_out: false, out: VData {}, in_start: store, in_count: 3 })
+            if out.offset.sel == V_OFFSET_PLUS {
+                pointer_add(s, mut p, p.ops.len() - 1, out)
+            }
+        }
+    }
+}
+
+priv fn build(s: Sleigh, x: Insn, mut p: Pcode, at: u32) fails { Fail } {
+    let ct: u32 = x.states[at.to_u64()].ct
+    let c: Ctor = s.sla.ctors[ct.to_u64()]
+    if c.templ == NONE {
+        fail Fail { what: "Ghidra's x86-64 spec has no p-code for the instruction at 0x${hex(x.addr)}" }
+    }
+    let t: Tpl = s.sla.tpls[c.templ.to_u64()]
+    if t.delay > 0 {
+        fail Fail { what: "delay slots are not supported" }
+    }
+    let oldbase: u32 = p.labelbase
+    p.labelbase = p.labelcount
+    p.labelcount += t.labels
+    for i in 0..t.op_count {
+        let op: OpT = s.sla.ops[(t.op_start + i).to_u64()]
+        if op.opc == 60 {
+            // BUILD: splice in an operand's own p-code.
+            let index: u32 = s.sla.vts[op.in_start.to_u64()].offset.value.to_u32()
+            let sym: Sym = operand_sym(s, ct, index)
+            if sym.triple != NONE && s.sla.syms[sym.triple.to_u64()].kind == SYM_SUBTABLE {
+                build(s, x, mut p, kid(x, at, index))?
+            }
+        } else if op.opc == 65 {
+            // LABELBUILD
+            let id: u64 = s.sla.vts[op.in_start.to_u64()].offset.value + p.labelbase.to_u64()
+            while p.labels.len() <= id {
+                p.labels.push(std.u64.MAX)
+            }
+            p.labels[id] = p.ops.len()
+        } else if op.opc == 61 || op.opc == 66 {
+            fail Fail { what: "delay slot or crossbuild p-code is not supported" }
+        } else {
+            dump(s, x, mut p, op, at)?
+        }
+    }
+    p.labelbase = oldbase
+}
+
+/// Expand the last decoded instruction into p-code.
+pub fn Sleigh.pcode(s: Sleigh, mut x: Insn, mut p: Pcode) fails { Fail } {
+    p.ops.truncate(0)
+    p.vars.truncate(0)
+    p.labels.truncate(0)
+    p.refs.truncate(0)
+    p.labelbase = 0
+    p.labelcount = 0
+    p.unique_off = (x.addr & s.sla.uniqmask.to_u64()) << 8
+    handles(s, mut x, 0)?
+    build(s, x, mut p, 0)?
+    for r in p.refs {
+        let v: VData = p.vars[r.var.to_u64()]
+        if v.offset >= p.labels.len() || p.labels[v.offset] == std.u64.MAX {
+            fail Fail { what: "p-code at 0x${hex(x.addr)} references a missing label" }
+        }
+        p.vars[r.var.to_u64()].offset = p.labels[v.offset].wrapping_sub(r.calling.to_u64()) & Sleigh.mask_of(v.size)
+    }
+}

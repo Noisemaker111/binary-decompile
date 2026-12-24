@@ -1,0 +1,26 @@
+namespace binary_decompile
+
+/// Every tool failure: what broke and what to do about it. Nothing is guessed or stubbed;
+/// whatever cannot be read or translated exactly ends the command with one of these.
+pub struct Fail { what: str }
+
+/// Fails with `what`; typed so it can sit in any branch of an expression.
+pub fn stop(what: str) fails { Fail } {
+    fail Fail { what: what.clone() }
+}
+
+/// Lowercase hex without a prefix.
+pub fn hex(v: u64) -> str {
+    let out = ""
+    push_hex(mut out, v)
+    out
+}
+
+pub fn push_hex(mut out: str, v: u64) {
+    if v >= 16 {
+        push_hex(mut out, v >> 4)
+    }
+    let d: u64 = v & 15
+    let digits: str = "0123456789abcdef"
+    out.push(digits[d..d + 1])
+}

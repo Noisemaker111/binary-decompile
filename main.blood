@@ -1,0 +1,83 @@
+namespace binary_decompile
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    try {
+        oracle_dump()?
+    } catch {
+        Fail { what } => std.sys.Stdio.eprintln(what),
+        e => std.sys.Stdio.eprintln("failed"),
+    }
+}
+
+// TEMP: same output as the C++ oracle for stdin lines "hexaddr hexbytes".
+fn oracle_dump() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error, std.Overflow, std.os.Errno } {
+    let args = std.os.args()
+    let file = std.sys.Fs.read(args[0])?
+    let s = Sleigh.new(Sla.parse(file)?, [("addrsize", 2), ("opsize", 1), ("rexprefix", 0), ("longMode", 1)])?
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let text = input.to_str()?
+    let x = Insn.new()
+    let p = Pcode.new()
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        let addr: u64 = parse_hex(parts[0])
+        let hx: [u8] = parts[1]
+        let bytes: Vec<u8> = []
+        for i in 0..hx.len() / 2 {
+            bytes.push((hexval(hx[i * 2]) << 4) | hexval(hx[i * 2 + 1]))
+        }
+        try {
+            s.decode(mut x, addr, bytes)?
+            out.push_str("${hex(addr)}: ")
+            let t = s.text(mut x)?
+            match t.find(" ") catch { _ => 0u64 } {
+                0 => { out.push_str("$t ") }
+                _ => { out.push_str(t) }
+            }
+            out.push_str(" ;len=${x.length}\n")
+            s.pcode(mut x, mut p)?
+            for op in p.ops {
+                out.push_str("  ${op.opc} ")
+                if op.has_out { show_vn(mut out, op.out) } else { out.push_str("-") }
+                for i in 0..op.in_count {
+                    out.push_str(" ")
+                    let v = p.vars[(op.in_start + i).to_u64()]
+                    if i == 0 && (op.opc == OPC_LOAD || op.opc == OPC_STORE) {
+                        out.push_str("[${s.sla.spaces[v.offset].name}]")
+                    } else {
+                        show_vn_s(mut out, s, v)
+                    }
+                }
+                out.push_str("\n")
+            }
+        } catch {
+            Fail { what } => out.push_str("${hex(addr)}: BAD $what\n"),
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn show_vn(mut out: std.bytes.Bytes, v: VData) {
+    let names: [str; 5] = ["const", "OTHER", "unique", "ram", "register"]
+    out.push_str("(${names[v.space.to_u64()]},0x${hex(v.offset)},${v.size})")
+}
+
+fn show_vn_s(mut out: std.bytes.Bytes, s: Sleigh, v: VData) {
+    show_vn(mut out, v)
+}
+
+fn hexval(c: u8) -> u8 {
+    if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }
+}
+
+fn parse_hex(s: str) -> u64 {
+    let v: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        v = (v << 4) | hexval(c).to_u64()
+    }
+    v
+}

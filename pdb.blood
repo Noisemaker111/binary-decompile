@@ -1,0 +1,512 @@
+namespace binary_decompile
+
+// PDB reader: the MSF container, the DBI stream, public and global symbols through their own hash
+// tables, and per-module symbol records. Only what a command touches is copied out of the mapping.
+
+pub struct Msf {
+    block_size: u64
+    sizes: Vec<u64>
+    first: Vec<u64>
+    blocks: Vec<u64>
+}
+
+pub fn Msf.open(data: [u8]) -> Msf fails { Fail } {
+    let magic: str = "Microsoft C/C++ MSF 7.00\r\n"
+    let want: [u8] = magic
+    if data.len() < 56 || data[0..want.len()] != want {
+        fail Fail { what: "not a PDB (MSF 7.00) file" }
+    }
+    let block_size: u64 = read_u32(data, 32)?.to_u64()
+    if block_size < 512 || (block_size & (block_size - 1)) != 0 {
+        fail Fail { what: "PDB has an invalid block size $block_size" }
+    }
+    let dir_bytes: u64 = read_u32(data, 44)?.to_u64()
+    let map_block: u64 = read_u32(data, 52)?.to_u64()
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_bytes)
+    for i in 0..(dir_bytes + block_size - 1) / block_size {
+        let b: u64 = read_u32(data, map_block * block_size + i * 4)?.to_u64()
+        let start: u64 = b * block_size
+        let n: u64 = std.num.min(block_size, dir_bytes - i * block_size)
+        if start + n > data.len() {
+            fail Fail { what: "PDB directory block is past the end of the file (truncated PDB)" }
+        }
+        dir.push_bytes(data[start..start + n])
+    }
+    let d: [u8] = dir.view_of()
+    let count: u64 = read_u32(d, 0)?.to_u64()
+    let msf: Msf = Msf { block_size, sizes: [], first: [], blocks: [] }
+    let at: u64 = 4 + count * 4
+    for i in 0..count {
+        let size: u32 = read_u32(d, 4 + i * 4)?
+        let size64: u64 = if size == std.u32.MAX { 0 } else { size.to_u64() }
+        msf.sizes.push(size64)
+        msf.first.push(msf.blocks.len())
+        for _ in 0..(size64 + block_size - 1) / block_size {
+            let b: u64 = read_u32(d, at)?.to_u64()
+            if (b + 1) * block_size > data.len() {
+                fail Fail { what: "PDB stream block is past the end of the file (truncated PDB)" }
+            }
+            msf.blocks.push(b)
+            at += 4
+        }
+    }
+    msf
+}
+
+/// Appends `len` bytes of `stream` starting at `off`.
+pub fn Msf.read(m: Msf, data: [u8], stream: u64, off: u64, len: u64, mut out: std.bytes.Bytes) fails { Fail } {
+    if stream >= m.sizes.len() || off + len > m.sizes[stream] {
+        fail Fail { what: "PDB stream $stream is shorter than a record needs (offset $off, length $len)" }
+    }
+    let at: u64 = off
+    let left: u64 = len
+    while left > 0 {
+        let block: u64 = m.blocks[m.first[stream] + at / m.block_size]
+        let inside: u64 = at % m.block_size
+        let n: u64 = std.num.min(left, m.block_size - inside)
+        let start: u64 = block * m.block_size + inside
+        out.push_bytes(data[start..start + n])
+        at += n
+        left -= n
+    }
+}
+
+pub fn Msf.slice(m: Msf, data: [u8], stream: u64, off: u64, len: u64) -> Vec<u8> fails { Fail } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    m.read(data, stream, off, len, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Msf.all(m: Msf, data: [u8], stream: u64) -> Vec<u8> fails { Fail } {
+    if stream >= m.sizes.len() {
+        fail Fail { what: "PDB has no stream $stream" }
+    }
+    m.slice(data, stream, 0, m.sizes[stream])?
+}
+
+@derive(Copy)
+pub struct PdbSection {
+    rva: u32
+    size: u32
+}
+
+@derive(Copy)
+pub struct Module {
+    stream: u64
+    syms: u64
+}
+
+@derive(Copy)
+pub struct Contrib {
+    sec: u32
+    off: u32
+    size: u32
+    module: u32
+}
+
+/// A procedure or thunk record from a module's symbol stream.
+pub struct Proc {
+    name: str
+    rva: u64
+    size: u64
+    /// Type index (TPI), or an item index (IPI) when `is_id`.
+    ti: u32
+    is_id: bool
+    thunk: bool
+    module: u32
+    at: u64
+}
+
+pub struct Public {
+    name: str
+    rva: u64
+    code: bool
+}
+
+pub struct Pdb {
+    msf: Msf
+    guid: Vec<u8>
+    sections: Vec<PdbSection>
+    modules: Vec<Module>
+    contribs: Vec<Contrib>
+    symrec: Vec<u8>
+    globals_stream: u64
+    publics_stream: u64
+    /// Offsets into `symrec` of the public records, sorted by address.
+    addr_map: Vec<u32>
+}
+
+pub fn Pdb.open(data: [u8]) -> Pdb fails { Fail } {
+    let msf: Msf = Msf.open(data)?
+    let info: Vec<u8> = msf.all(data, 1)?
+    if info.len() < 28 {
+        fail Fail { what: "PDB info stream is too short" }
+    }
+    let guid: Vec<u8> = []
+    for i in 12u64..28u64 {
+        guid.push(info[i])
+    }
+    let dbi: Vec<u8> = msf.all(data, 3)?
+    let d: [u8] = dbi.view_of()
+    if d.len() < 64 {
+        fail Fail { what: "PDB has no DBI stream (a type-only PDB has no symbols)" }
+    }
+    let globals_stream: u64 = read_u16(d, 12)?.to_u64()
+    let publics_stream: u64 = read_u16(d, 16)?.to_u64()
+    let symrec_stream: u64 = read_u16(d, 20)?.to_u64()
+    let mod_size: u64 = read_u32(d, 24)?.to_u64()
+    let contrib_size: u64 = read_u32(d, 28)?.to_u64()
+    let map_size: u64 = read_u32(d, 32)?.to_u64()
+    let source_size: u64 = read_u32(d, 36)?.to_u64()
+    let tsm_size: u64 = read_u32(d, 40)?.to_u64()
+    let dbg_size: u64 = read_u32(d, 48)?.to_u64()
+    let ec_size: u64 = read_u32(d, 52)?.to_u64()
+
+    let modules: Vec<Module> = []
+    let at: u64 = 64
+    while at + 64 < 64 + mod_size {
+        let stream: u16 = read_u16(d, at + 34)?
+        let syms: u64 = read_u32(d, at + 36)?.to_u64()
+        modules.push(Module { stream: stream.to_u64(), syms: if stream == 0xffff { 0 } else { syms } })
+        let p: u64 = at + 64
+        while d[p] != 0 {
+            p += 1
+        }
+        p += 1
+        while d[p] != 0 {
+            p += 1
+        }
+        p += 1
+        at = (p + 3) & ~3u64
+    }
+
+    let contribs: Vec<Contrib> = []
+    let c: u64 = 64 + mod_size
+    if contrib_size >= 4 {
+        let version: u32 = read_u32(d, c)?
+        let step: u64 = if version == 0xeffe0000 + 20140516 { 32 } else { 28 }
+        for i in 0..(contrib_size - 4) / step {
+            let e: u64 = c + 4 + i * step
+            contribs.push(Contrib {
+                sec: read_u16(d, e)?.to_u32(),
+                off: read_u32(d, e + 4)?,
+                size: read_u32(d, e + 8)?,
+                module: read_u16(d, e + 16)?.to_u32(),
+            })
+        }
+    }
+
+    let sections: Vec<PdbSection> = []
+    let dbg_at: u64 = 64 + mod_size + contrib_size + map_size + source_size + tsm_size + ec_size
+    if dbg_size < 12 {
+        fail Fail { what: "PDB carries no section headers, so symbol addresses cannot be computed" }
+    }
+    let sec_stream: u64 = read_u16(d, dbg_at + 10)?.to_u64()
+    if sec_stream == 0xffff {
+        fail Fail { what: "PDB carries no section headers, so symbol addresses cannot be computed" }
+    }
+    let omap: u16 = read_u16(d, dbg_at + 8)?
+    if omap != 0xffff {
+        fail Fail { what: "this PDB was rewritten by a post-link optimizer (OMAP); its addresses are not supported" }
+    }
+    let secs: Vec<u8> = msf.all(data, sec_stream)?
+    for i in 0..secs.len() / 40 {
+        sections.push(PdbSection { rva: read_u32(secs, i * 40 + 12)?, size: read_u32(secs, i * 40 + 8)? })
+    }
+
+    let symrec: Vec<u8> = msf.all(data, symrec_stream)?
+    let head: Vec<u8> = msf.slice(data, publics_stream, 0, 8)?
+    let hash_size: u64 = read_u32(head, 0)?.to_u64()
+    let addr_size: u64 = read_u32(head, 4)?.to_u64()
+    let raw: Vec<u8> = msf.slice(data, publics_stream, 28 + hash_size, addr_size)?
+    let addr_map: Vec<u32> = []
+    addr_map.reserve(addr_size / 4)
+    for i in 0..addr_size / 4 {
+        addr_map.push(read_u32(raw, i * 4)?)
+    }
+    Pdb { msf, guid, sections, modules, contribs, symrec, globals_stream, publics_stream, addr_map }
+}
+
+/// RVA of a `segment:offset` pair; `.None` for absolute symbols, which have no address.
+pub fn Pdb.rva(p: Pdb, seg: u32, off: u32) -> Option<u64> {
+    if seg == 0 || seg.to_u64() > p.sections.len() { return .None }
+    .Some(p.sections[(seg - 1).to_u64()].rva.to_u64() + off.to_u64())
+}
+
+/// The public record at `at` in the symbol record stream.
+pub fn Pdb.public_at(p: Pdb, at: u64) -> Option<Public> fails { Fail } {
+    let d: [u8] = p.symrec.view_of()
+    if read_u16(d, at + 2)? != 0x110e { return .None }
+    let flags: u32 = read_u32(d, at + 4)?
+    let off: u32 = read_u32(d, at + 8)?
+    let seg: u16 = read_u16(d, at + 12)?
+    let .Some(rva) = p.rva(seg.to_u32(), off) else { return .None }
+    .Some(Public { name: read_cstr(d, at + 14)?, rva, code: (flags & 3) != 0 })
+}
+
+priv fn public_rva(p: Pdb, at: u64) -> u64 fails { Fail } {
+    let d: [u8] = p.symrec.view_of()
+    let off: u32 = read_u32(d, at + 8)?
+    let seg: u16 = read_u16(d, at + 12)?
+    p.rva(seg.to_u32(), off).unwrap_or(0)
+}
+
+/// Index into the address map of the last public at or before `rva`.
+pub fn Pdb.public_floor(p: Pdb, rva: u64) -> Option<u64> fails { Fail } {
+    let lo: u64 = 0
+    let hi: u64 = p.addr_map.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if public_rva(p, p.addr_map[mid].to_u64())? <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// The public symbol that starts exactly at `rva`.
+pub fn Pdb.public_exact(p: Pdb, rva: u64) -> Option<Public> fails { Fail } {
+    let .Some(i) = p.public_floor(rva)? else { return .None }
+    let .Some(sym) = p.public_at(p.addr_map[i].to_u64())? else { return .None }
+    if sym.rva != rva { return .None }
+    .Some(sym)
+}
+
+/// The PDB's case-insensitive string hash (`HashStringV1`).
+@overflow(wrap)
+pub fn pdb_hash(name: str) -> u32 fails { Fail } {
+    let d: [u8] = name
+    let res: u32 = 0
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        res ^= read_u32(d, i)?
+        i += 4
+    }
+    if i + 2 <= d.len() {
+        res ^= read_u16(d, i)?.to_u32()
+        i += 2
+    }
+    if i < d.len() {
+        res ^= d[i].to_u32()
+    }
+    res |= 0x20202020
+    res ^= res >> 11
+    res ^ (res >> 16)
+}
+
+/// Offsets into the symbol record stream of every record in `name`'s hash bucket of a GSI table.
+priv fn gsi_bucket(p: Pdb, data: [u8], stream: u64, base: u64, name: str) -> Vec<u64> fails { Fail } {
+    let out: Vec<u64> = []
+    let head: Vec<u8> = p.msf.slice(data, stream, base, 16)?
+    if read_u32(head, 0)? != std.u32.MAX {
+        fail Fail { what: "PDB symbol hash table has an unknown format" }
+    }
+    let records: u64 = read_u32(head, 8)?.to_u64()
+    let bucket_bytes: u64 = read_u32(head, 12)?.to_u64()
+    if records == 0 || bucket_bytes < 129 * 4 { return out }
+    let buckets: Vec<u8> = p.msf.slice(data, stream, base + 16 + records, bucket_bytes)?
+    let want: u64 = (pdb_hash(name)? % 4096).to_u64()
+    let present: u64 = 0
+    let slot: u64 = std.u64.MAX
+    for i in 0u64..4097u64 {
+        let word: u32 = read_u32(buckets, (i / 32) * 4)?
+        if ((word >> (i % 32).to_u32()) & 1) != 0 {
+            if i == want {
+                slot = present
+                break
+            }
+            present += 1
+        }
+    }
+    if slot == std.u64.MAX { return out }
+    let offsets: u64 = 129 * 4
+    let start: u64 = read_u32(buckets, offsets + slot * 4)?.to_u64() / 12
+    let end: u64 = if offsets + (slot + 2) * 4 <= bucket_bytes {
+        read_u32(buckets, offsets + (slot + 1) * 4)?.to_u64() / 12
+    } else {
+        records / 8
+    }
+    let hr: Vec<u8> = p.msf.slice(data, stream, base + 16 + start * 8, (end - start) * 8)?
+    for i in 0..end - start {
+        let off: u32 = read_u32(hr, i * 8)?
+        out.push(off.to_u64() - 1)
+    }
+    out
+}
+
+/// Public symbols whose decorated name is exactly `name`.
+pub fn Pdb.publics_named(p: Pdb, data: [u8], name: str) -> Vec<Public> fails { Fail } {
+    let out: Vec<Public> = []
+    for at in gsi_bucket(p, data, p.publics_stream, 28, name)? {
+        if p.public_at(at)? is .Some(sym) && sym.name == name {
+            out.push(sym.clone())
+        }
+    }
+    out
+}
+
+/// A global data symbol: its address and type index.
+@derive(Copy)
+pub struct DataSym {
+    rva: u64
+    ti: u32
+}
+
+/// What the global symbol table knows about a fully qualified name.
+pub struct Globals {
+    /// (module index, offset of the procedure record in its stream)
+    procs: Vec<(u32, u64)>
+    datas: Vec<DataSym>
+}
+
+pub fn Pdb.globals_named(p: Pdb, data: [u8], name: str) -> Globals fails { Fail } {
+    let out: Globals = Globals { procs: [], datas: [] }
+    let d: [u8] = p.symrec.view_of()
+    for at in gsi_bucket(p, data, p.globals_stream, 0, name)? {
+        let kind: u16 = read_u16(d, at + 2)?
+        if kind == 0x1125 || kind == 0x1127 {
+            if read_cstr(d, at + 14)? != name { continue }
+            let off: u32 = read_u32(d, at + 8)?
+            let module: u16 = read_u16(d, at + 12)?
+            if module > 0 {
+                out.procs.push((module.to_u32() - 1, off.to_u64()))
+            }
+        } else if kind == 0x110c || kind == 0x110d {
+            if read_cstr(d, at + 14)? != name { continue }
+            let ti: u32 = read_u32(d, at + 4)?
+            let off: u32 = read_u32(d, at + 8)?
+            let seg: u16 = read_u16(d, at + 12)?
+            if p.rva(seg.to_u32(), off) is .Some(rva) {
+                out.datas.push(DataSym { rva, ti })
+            }
+        }
+    }
+    out
+}
+
+/// A module's symbol records.
+pub fn Pdb.module_symbols(p: Pdb, data: [u8], module: u32) -> Vec<u8> fails { Fail } {
+    if module.to_u64() >= p.modules.len() {
+        fail Fail { what: "PDB symbol refers to missing module $module" }
+    }
+    let m: Module = p.modules[module.to_u64()]
+    if m.syms == 0 { return [] }
+    p.msf.slice(data, m.stream, 0, m.syms)?
+}
+
+pub fn is_proc_record(kind: u16) -> bool {
+    kind == 0x110f || kind == 0x1110 || kind == 0x1146 || kind == 0x1147
+}
+
+/// The procedure or thunk recorded at `at` of a module stream; `.None` for other records.
+pub fn Pdb.proc_at(p: Pdb, syms: [u8], module: u32, at: u64) -> Option<Proc> fails { Fail } {
+    let kind: u16 = read_u16(syms, at + 2)?
+    if is_proc_record(kind) {
+        let off: u32 = read_u32(syms, at + 32)?
+        let seg: u16 = read_u16(syms, at + 36)?
+        let .Some(rva) = p.rva(seg.to_u32(), off) else { return .None }
+        .Some(Proc {
+            name: read_cstr(syms, at + 39)?,
+            rva,
+            size: read_u32(syms, at + 16)?.to_u64(),
+            ti: read_u32(syms, at + 28)?,
+            is_id: kind == 0x1146 || kind == 0x1147,
+            thunk: false,
+            module,
+            at,
+        })
+    } else if kind == 0x1102 {
+        let off: u32 = read_u32(syms, at + 16)?
+        let seg: u16 = read_u16(syms, at + 20)?
+        let .Some(rva) = p.rva(seg.to_u32(), off) else { return .None }
+        .Some(Proc {
+            name: read_cstr(syms, at + 25)?,
+            rva,
+            size: read_u16(syms, at + 22)?.to_u64(),
+            ti: 0,
+            is_id: false,
+            thunk: true,
+            module,
+            at,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Every procedure and thunk of one module.
+pub fn Pdb.procs_of(p: Pdb, syms: [u8], module: u32) -> Vec<Proc> fails { Fail } {
+    let out: Vec<Proc> = []
+    let at: u64 = 4
+    while at + 4 <= syms.len() {
+        let len: u64 = read_u16(syms, at)?.to_u64()
+        if len < 2 { break }
+        if p.proc_at(syms, module, at)? is .Some(pr) {
+            out.push(pr.clone())
+        }
+        at += len + 2
+    }
+    out
+}
+
+/// The module whose code contains `rva`.
+pub fn Pdb.module_of(p: Pdb, rva: u64) -> Option<u32> {
+    let sec: u32 = 0
+    let off: u64 = 0
+    for i in 0..p.sections.len() {
+        let s: PdbSection = p.sections[i]
+        if rva >= s.rva.to_u64() && rva < s.rva.to_u64() + s.size.to_u64() {
+            sec = i.to_u32() + 1
+            off = rva - s.rva.to_u64()
+        }
+    }
+    if sec == 0 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = p.contribs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let c: Contrib = p.contribs[mid]
+        if c.sec < sec || (c.sec == sec && c.off.to_u64() <= off) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let c: Contrib = p.contribs[lo - 1]
+    if c.sec == sec && off < c.off.to_u64() + c.size.to_u64() {
+        .Some(c.module)
+    } else {
+        .None
+    }
+}
+
+/// Parameter names a procedure records, in declaration order (`this` included when present).
+pub fn param_names(syms: [u8], proc_at: u64) -> Vec<str> fails { Fail } {
+    let end: u64 = read_u32(syms, proc_at + 8)?.to_u64()
+    let flagged: Vec<str> = []
+    let relative: Vec<str> = []
+    let at: u64 = proc_at + read_u16(syms, proc_at)?.to_u64() + 2
+    let depth: u32 = 0
+    while at < end && at + 4 <= syms.len() {
+        let len: u64 = read_u16(syms, at)?.to_u64()
+        if len < 2 { break }
+        let kind: u16 = read_u16(syms, at + 2)?
+        // Blocks and inline sites open nested scopes whose locals are not parameters.
+        if kind == 0x1103 || kind == 0x114d || kind == 0x115d {
+            depth += 1
+        } else if kind == 0x6 || kind == 0x114e {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && kind == 0x113e && (read_u16(syms, at + 8)? & 1) != 0 {
+            flagged.push(read_cstr(syms, at + 10)?)
+        } else if depth == 0 && kind == 0x1111 {
+            relative.push(read_cstr(syms, at + 14)?)
+        } else if depth == 0 && kind == 0x1106 {
+            relative.push(read_cstr(syms, at + 10)?)
+        }
+        at += len + 2
+    }
+    if flagged.len() > 0 { flagged } else { relative }
+}

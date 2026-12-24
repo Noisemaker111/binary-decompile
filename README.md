@@ -53,7 +53,7 @@ status is non-zero.
 
 ## Install
 
-Linux x86-64. Needs Blood `v0.0.19`, clang and libstdc++ to build; `curl`, `sha256sum` and `unzip`
+Linux x86-64 (not yet tried on Windows). Needs Blood `v0.0.19`, clang and libstdc++ to build; `curl`, `sha256sum` and `unzip`
 for `setup`.
 
 ```sh
@@ -92,7 +92,7 @@ Measured while building it:
 
 ## Speed
 
-On a busy 8-core server (load average 30 to 50), so expect variation:
+On a busy 8-core machine (load average 30 to 50), so expect variation:
 
 | Query | Time | Peak memory |
 | --- | --- | --- |
@@ -107,3 +107,10 @@ On a busy 8-core server (load average 30 to 50), so expect variation:
 Very large methods can take more than one second on a loaded machine. The largest one timed used
 about 0.6 s of CPU; its time on a quiet machine has not been measured. `batch` loads the binary and
 PDB once for many questions.
+
+## License and credit
+
+MIT ([LICENSE](LICENSE)). The decompiler and processor specs are
+[Ghidra](https://github.com/NationalSecurityAgency/ghidra)'s (Apache 2.0), fetched by `setup` and
+not included here. The instruction decoder and decompiler protocol code follow Ghidra's C++
+sources; [NOTICE](NOTICE) lists those files.

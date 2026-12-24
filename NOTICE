@@ -1,0 +1,20 @@
+binary-decompile
+Copyright (c) 2026 NoisemakerJon. MIT licensed (see LICENSE), except as noted below.
+
+Ghidra
+https://github.com/NationalSecurityAgency/ghidra
+By the National Security Agency and contributors, Apache License 2.0
+(see LICENSES/Apache-2.0.txt).
+
+The decompiler, the SLEIGH processor specs and all of the analysis quality are Ghidra's.
+No Ghidra binaries or spec files are included in this repository: `binary-decompile setup`
+downloads them from the official release.
+
+These files were written in Blood by following Ghidra 12.2's C++ sources (the SLEIGH runtime,
+the `.sla` format and the decompiler protocol). Treat the parts derived from Ghidra as
+modified versions under the Apache License 2.0:
+
+  sla.blood  sleigh.blood  marshal.blood  ids.blood  pipe.blood  serve.blood
+  decompile.blood  ptypes.blood  proto.blood
+
+This project is not affiliated with or endorsed by the NSA or the Ghidra project.

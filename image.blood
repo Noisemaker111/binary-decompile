@@ -223,3 +223,112 @@ pub fn Image.copy_at(img: Image, data: [u8], addr: u64, n: u64, mut out: Vec<u8>
 pub fn Image.address_of(img: Image, n: u64) -> u64 {
     if img.pe && n < img.base { img.base + n } else { n }
 }
+
+/// The PDB GUID a PE binary was linked against (its CodeView `RSDS` debug record).
+pub fn codeview_guid(img: Image, data: [u8]) -> Option<Vec<u8>> fails { Fail } {
+    let .Some(pe) = binfmt.parse_pe(data) else {
+        fail Fail { what: "malformed PE headers" }
+    }
+    if pe.header.number_of_rva_and_sizes <= 6 { return .None }
+    let rva: u32 = read_u32(data, pe.header.dirs_offset + 48)?
+    let size: u32 = read_u32(data, pe.header.dirs_offset + 52)?
+    if rva == 0 { return .None }
+    let at: u64 = img.offset_of(img.base + rva.to_u64())?
+    for i in 0..(size / 28).to_u64() {
+        let e: u64 = at + i * 28
+        if read_u32(data, e + 12)? != 2 { continue }
+        let raw: u64 = read_u32(data, e + 24)?.to_u64()
+        if read_u32(data, raw)? != 0x5344_5352 { continue }
+        let out: Vec<u8> = []
+        for k in raw + 4..raw + 20 {
+            if k >= data.len() { fail Fail { what: "PE debug record is truncated" } }
+            out.push(data[k])
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Named exports of a PE image (functions inside executable sections).
+pub fn pe_exports(img: Image, data: [u8], mut out: Vec<NamedSym>) fails { Fail } {
+    let .Some(pe) = binfmt.parse_pe(data) else {
+        fail Fail { what: "malformed PE headers" }
+    }
+    if pe.header.number_of_rva_and_sizes == 0 { return }
+    let rva: u32 = read_u32(data, pe.header.dirs_offset)?
+    if rva == 0 { return }
+    let at: u64 = img.offset_of(img.base + rva.to_u64())?
+    let nnames: u32 = read_u32(data, at + 24)?
+    let funcs: u64 = img.offset_of(img.base + read_u32(data, at + 28)?.to_u64())?
+    let names: u64 = img.offset_of(img.base + read_u32(data, at + 32)?.to_u64())?
+    let ordinals: u64 = img.offset_of(img.base + read_u32(data, at + 36)?.to_u64())?
+    for i in 0..nnames.to_u64() {
+        let name_rva: u32 = read_u32(data, names + i * 4)?
+        let ord: u16 = read_u16(data, ordinals + i * 2)?
+        let target: u64 = img.base + read_u32(data, funcs + ord.to_u64() * 4)?.to_u64()
+        let .Some(si) = img.section_of(target) else { continue }
+        let func: bool = img.sections[si].exec
+        let size: u64 = 0
+        if frame_of(img, target) is .Some(r) {
+            size = r.addr + r.size - target
+        }
+        out.push(NamedSym { addr: target, size, name: read_cstr(data, img.offset_of(img.base + name_rva.to_u64())?)?, func })
+    }
+}
+
+/// Defined functions and objects of `.symtab` and `.dynsym`.
+pub fn elf_symbols(img: Image, data: [u8], mut out: Vec<NamedSym>) fails { Fail } {
+    let .Some(elf) = binfmt.parse_elf64(data) else {
+        fail Fail { what: "malformed or non-ELF64 headers" }
+    }
+    let seen: Set<str> = Set.new()
+    // `.symtab` first: it carries local symbols the dynamic table lacks.
+    for want in [2u32, 11u32] {
+        for h in elf.shdrs {
+            if h.sh_type != want || h.sh_link.to_u64() >= elf.shdrs.len() { continue }
+            let str_off: u64 = elf.shdrs[h.sh_link.to_u64()].sh_offset
+            for i in 0..h.sh_size / 24 {
+                let at: u64 = h.sh_offset + i * 24
+                let info: u8 = data[at + 4]
+                let kind: u8 = info & 0xf
+                let shndx: u16 = read_u16(data, at + 6)?
+                if shndx == 0 || shndx >= 0xff00 || (kind != 2 && kind != 1 && kind != 10) { continue }
+                let value: u64 = read_u64(data, at + 8)?
+                let name: str = read_cstr(data, str_off + read_u32(data, at)?.to_u64())?
+                if name.len() == 0 || img.section_of(value).is_none() { continue }
+                if !seen.insert("${value} $name") { continue }
+                out.push(NamedSym { addr: value, size: read_u64(data, at + 16)?, name, func: kind != 1 })
+            }
+        }
+    }
+}
+
+/// Names the lazy-binding stubs: every `jmp [rip+slot]` in a PLT section whose slot is an import.
+pub fn plt_stubs(img: Image, data: [u8], mut out: Vec<NamedSym>) fails { Fail } {
+    for s in img.sections {
+        if !s.name.starts_with(".plt") || s.off + s.filesz > data.len() { continue }
+        let b: [u8] = data[s.off..s.off + s.filesz]
+        let i: u64 = 0
+        while i + 6 <= b.len() {
+            if b[i] != 0xff || b[i + 1] != 0x25 {
+                i += 1
+                continue
+            }
+            let disp: u32 = read_u32(b, i + 2)?
+            let wide: u64 = if disp >= 0x8000_0000 { disp.to_u64() | 0xffff_ffff_0000_0000 } else { disp.to_u64() }
+            let slot: u64 = wrapping_add(s.addr + i + 6, wide)
+            if img.imports.lookup(slot) is .Some(name) {
+                let start: u64 = i
+                if start >= 1 && b[start - 1] == 0xf2 { start -= 1 }
+                if start >= 4 && b[start - 4] == 0xf3 && b[start - 3] == 0x0f && b[start - 2] == 0x1e && b[start - 1] == 0xfa { start -= 4 }
+                out.push(NamedSym { addr: s.addr + start, size: i + 6 - start, name: name.clone(), func: true })
+            }
+            i += 6
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn wrapping_add(a: u64, b: u64) -> u64 {
+    a + b
+}

@@ -1,0 +1,468 @@
+namespace binary_decompile
+
+// One loaded program: the image, its PDB when given (checked to belong to it), and the symbol
+// lookups every command shares.
+
+pub struct Func {
+    addr: u64
+    size: u64
+    name: str
+    /// Function type index in the PDB, 0 when nothing records one.
+    ti: u32
+    /// Parameter names the PDB records.
+    params: Vec<str>
+    thunk: bool
+}
+
+pub struct DataRef {
+    addr: u64
+    name: str
+    /// Type index in the PDB, 0 when unknown.
+    ti: u32
+}
+
+pub struct Module_ {
+    syms: Vec<u8>
+    /// Sorted by address.
+    procs: Vec<Proc>
+}
+
+pub struct Debug {
+    pdb: Pdb
+    types: Types
+    ids: Tpi
+    modules: Map<u32, u64>
+    loaded: Vec<Module_>
+}
+
+/// An ELF symbol, PE export or PLT stub.
+pub struct NamedSym {
+    addr: u64
+    size: u64
+    name: str
+    func: bool
+}
+
+pub struct Program {
+    image: Image
+    /// Empty without a PDB, else exactly one.
+    dbg: Vec<Debug>
+    /// Sorted by address.
+    syms: Vec<NamedSym>
+}
+
+pub fn Debug.open(data: [u8]) -> Debug fails { Fail } {
+    let pdb: Pdb = Pdb.open(data)?
+    let types: Types = Types.open(pdb, data)?
+    let ids: Tpi = Tpi.open(pdb.msf, data, 4)?
+    Debug { pdb, types, ids, modules: Map.new(), loaded: [] }
+}
+
+pub fn Debug.size_of(mut d: Debug, data: [u8], ti: u32) -> u64 fails { Fail } {
+    d.types.size_of(d.pdb, data, ti)?
+}
+
+priv fn guid_text(g: [u8]) -> str {
+    let out: str = ""
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let b: u64 = g[order[i]].to_u64()
+        if b < 16 { out.push("0") }
+        push_hex(mut out, b)
+    }
+    out
+}
+
+pub fn Program.load(bin: [u8], pdb: [u8]) -> Program fails { Fail } {
+    let image: Image = Image.load(bin)?
+    let syms: Vec<NamedSym> = []
+    let dbg: Vec<Debug> = []
+    if pdb.len() > 0 {
+        if !image.pe {
+            fail Fail { what: "a PDB was given for an ELF binary; PDBs describe PE binaries only" }
+        }
+        let d: Debug = Debug.open(pdb)?
+        let .Some(want) = codeview_guid(image, bin)? else {
+            fail Fail { what: "the binary records no PDB signature, so the given PDB cannot be shown to match it" }
+        }
+        if want.view_of() != d.pdb.guid.view_of() {
+            fail Fail { what: "the PDB does not belong to this binary (binary expects ${guid_text(want)}, PDB is ${guid_text(d.pdb.guid)})" }
+        }
+        dbg.push(move d)
+    }
+    if image.pe {
+        pe_exports(image, bin, mut syms)?
+    } else {
+        elf_symbols(image, bin, mut syms)?
+        plt_stubs(image, bin, mut syms)?
+    }
+    syms.sort_by { a, b => a.addr.cmp(b.addr) }
+    Program { image, dbg, syms }
+}
+
+/// Index of the last symbol at or before `addr`.
+priv fn sym_floor(syms: [NamedSym], addr: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = syms.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if syms[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// The `.pdata` range containing `addr`.
+pub fn frame_of(img: Image, addr: u64) -> Option<Range> {
+    let lo: u64 = 0
+    let hi: u64 = img.frames.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if img.frames[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let r: Range = img.frames[lo - 1]
+    if addr - r.addr < r.size { .Some(r) } else { .None }
+}
+
+/// Loads a module's procedures once and returns its cache slot.
+priv fn module_slot(mut d: Debug, pdb: [u8], module: u32) -> u64 fails { Fail } {
+    if d.modules.lookup(module) is .Some(i) { return i }
+    let syms: Vec<u8> = d.pdb.module_symbols(pdb, module)?
+    let procs: Vec<Proc> = d.pdb.procs_of(syms, module)?
+    procs.sort_by { a, b => a.rva.cmp(b.rva) }
+    let i: u64 = d.loaded.len()
+    d.loaded.push(Module_ { syms, procs })
+    d.modules.insert(module, i)
+    i
+}
+
+/// The function type behind a procedure record (`_ID` records point into the id stream).
+priv fn proc_type(mut d: Debug, pdb: [u8], ti: u32, is_id: bool) -> u32 fails { Fail } {
+    if !is_id || ti == 0 { return ti }
+    let r: Rec = d.ids.record(d.pdb.msf, pdb, ti)?
+    if r.kind != LF_FUNC_ID && r.kind != LF_MFUNC_ID {
+        fail Fail { what: "PDB function id 0x${hex(ti.to_u64())} has the wrong kind" }
+    }
+    read_u32(r.data, 4)?
+}
+
+priv fn pdb_func(mut d: Debug, img: Image, pdb: [u8], rva: u64) -> Option<Func> fails { Fail } {
+    let .Some(module) = d.pdb.module_of(rva) else { return .None }
+    let slot: u64 = module_slot(mut d, pdb, module)?
+    let lo: u64 = 0
+    let hi: u64 = d.loaded[slot].procs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if d.loaded[slot].procs[mid].rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let pr: Proc = d.loaded[slot].procs[lo - 1].clone()
+    if rva != pr.rva && rva >= pr.rva + pr.size { return .None }
+    let params: Vec<str> = if pr.thunk { [] } else { param_names(d.loaded[slot].syms, pr.at)? }
+    let ti: u32 = proc_type(mut d, pdb, pr.ti, pr.is_id)?
+    .Some(Func { addr: img.base + pr.rva, size: pr.size, name: pr.name.clone(), ti, params, thunk: pr.thunk })
+}
+
+priv fn public_func(d: Debug, img: Image, rva: u64) -> Option<Func> needs { Cxx } fails { Fail } {
+    let .Some(i) = d.pdb.public_floor(rva)? else { return .None }
+    let .Some(sym) = d.pdb.public_at(d.pdb.addr_map[i].to_u64())? else { return .None }
+    let size: u64 = 0
+    if frame_of(img, img.base + sym.rva) is .Some(r) {
+        size = r.addr + r.size - (img.base + sym.rva)
+    }
+    if rva != sym.rva && rva >= sym.rva + size { return .None }
+    if !sym.code && size == 0 { return .None }
+    .Some(Func { addr: img.base + sym.rva, size, name: demangle(sym.name), ti: 0, params: [], thunk: false })
+}
+
+/// The function containing `addr`, from the best record available.
+pub fn Program.func_containing(mut p: Program, pdb: [u8], addr: u64) -> Option<Func> needs { Cxx } fails { Fail } {
+    if !p.dbg.is_empty() && addr >= p.image.base {
+        let rva: u64 = addr - p.image.base
+        if pdb_func(mut p.dbg[0], p.image, pdb, rva)? is .Some(f) { return .Some(f.clone()) }
+        if public_func(p.dbg[0], p.image, rva)? is .Some(f) { return .Some(f.clone()) }
+    }
+    if sym_floor(p.syms, addr) is .Some(i) {
+        let s: view NamedSym = p.syms[i]
+        if s.func && (addr == s.addr || addr - s.addr < s.size) {
+            return .Some(Func { addr: s.addr, size: s.size, name: demangle(s.name), ti: 0, params: [], thunk: false })
+        }
+    }
+    if frame_of(p.image, addr) is .Some(r) {
+        return .Some(Func { addr: r.addr, size: r.size, name: "sub_${hex(r.addr)}", ti: 0, params: [], thunk: false })
+    }
+    .None
+}
+
+/// The named data that starts exactly at `addr`.
+pub fn Program.data_at(mut p: Program, pdb: [u8], addr: u64) -> Option<DataRef> needs { Cxx } fails { Fail } {
+    if !p.dbg.is_empty() && addr >= p.image.base {
+        let rva: u64 = addr - p.image.base
+        if p.dbg[0].pdb.public_exact(rva)? is .Some(sym) {
+            let name: str = demangle(sym.name)
+            let ti: u32 = 0
+            let g: Globals = p.dbg[0].pdb.globals_named(pdb, name)?
+            for d in g.datas {
+                if d.rva == rva { ti = d.ti }
+            }
+            return .Some(DataRef { addr, name, ti })
+        }
+    }
+    if sym_floor(p.syms, addr) is .Some(i) {
+        let s: view NamedSym = p.syms[i]
+        if !s.func && addr == s.addr {
+            return .Some(DataRef { addr, name: demangle(s.name), ti: 0 })
+        }
+    }
+    .None
+}
+
+/// Accepts `0x...`, `sub_...` (both hex addresses or RVAs).
+pub fn parse_address(q: str) -> Option<u64> {
+    let digits: str = if q.starts_with("0x") || q.starts_with("0X") {
+        q[2..q.len()].clone()
+    } else if q.starts_with("sub_") {
+        q[4..q.len()].clone()
+    } else {
+        return .None
+    }
+    let b: [u8] = digits
+    if b.len() == 0 || b.len() > 16 { return .None }
+    let v: u64 = 0
+    for c in b {
+        let d: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            return .None
+        }
+        v = (v << 4) | d.to_u64()
+    }
+    .Some(v)
+}
+
+priv fn add_unique(mut out: Vec<u64>, v: u64) {
+    if !out.contains(v) { out.push(v) }
+}
+
+/// Addresses of every function or symbol called `q` (several for overloads).
+pub fn Program.resolve(mut p: Program, pdb: [u8], q: str) -> Vec<u64> needs { Cxx } fails { Fail } {
+    let out: Vec<u64> = []
+    if parse_address(q) is .Some(n) {
+        out.push(p.image.address_of(n))
+        return out
+    }
+    if !p.dbg.is_empty() {
+        let g: Globals = p.dbg[0].pdb.globals_named(pdb, q)?
+        for entry in g.procs {
+            let module: u32 = entry.0
+            let at: u64 = entry.1
+            let slot: u64 = module_slot(mut p.dbg[0], pdb, module)?
+            if p.dbg[0].pdb.proc_at(p.dbg[0].loaded[slot].syms, module, at)? is .Some(pr) {
+                add_unique(mut out, p.image.base + pr.rva)
+            }
+        }
+        if out.is_empty() {
+            for d in g.datas {
+                add_unique(mut out, p.image.base + d.rva)
+            }
+        }
+        if out.is_empty() {
+            for s in p.dbg[0].pdb.publics_named(pdb, q)? {
+                add_unique(mut out, p.image.base + s.rva)
+            }
+        }
+    }
+    if out.is_empty() {
+        for s in p.syms {
+            if s.name == q || demangle(s.name) == q {
+                add_unique(mut out, s.addr)
+            }
+        }
+    }
+    // Last resort for decorated-only publics (no module records): compare demangled names.
+    if out.is_empty() {
+        for h in p.search(pdb, q, 0)? {
+            if h.name == q { add_unique(mut out, h.addr) }
+        }
+    }
+    out
+}
+
+// ---- Search ----
+
+pub struct Hit {
+    addr: u64
+    size: u64
+    name: str
+    /// Decorated name, when it differs.
+    raw: str
+    /// "func", "data" or "thunk".
+    kind: str
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Case-insensitive (ASCII) substring test; `needle` must already be lower case.
+pub fn contains_folded(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    let first: u8 = needle[0]
+    for i in 0..hay.len() - needle.len() + 1 {
+        if lower(hay[i]) != first { continue }
+        let k: u64 = 1
+        while k < needle.len() && lower(hay[i + k]) == needle[k] {
+            k += 1
+        }
+        if k == needle.len() { return true }
+    }
+    false
+}
+
+priv fn folded(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b {
+        out.push(lower(c))
+    }
+    out
+}
+
+/// The longest identifier of the filter that a decorated name must also contain.
+priv fn anchor_word(filter: [u8]) -> Vec<u8> {
+    let best: Vec<u8> = []
+    let cur: Vec<u8> = []
+    let skip: [str; 14] = [
+        "vftable", "vbtable", "operator", "dynamic", "initializer", "destructor", "rtti", "string",
+        "anonymous", "namespace", "deleting", "scalar", "vector", "unsigned",
+    ]
+    for i in 0..filter.len() + 1 {
+        let c: u8 = if i < filter.len() { filter[i] } else { 0 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            cur.push(c)
+            continue
+        }
+        let special: bool = false
+        for w in skip {
+            let wb: [u8] = w
+            if cur.view_of() == wb { special = true }
+        }
+        // Built-in type names are encoded as single letters in decorated names.
+        if !special && cur.len() > best.len() && cur.len() >= 6 {
+            best = cur.clone()
+        }
+        cur.clear()
+    }
+    best
+}
+
+priv fn pdb_search(mut p: Program, pdb: [u8], want: [u8], limit: u64, mut out: Vec<Hit>) needs { Cxx } fails { Fail } {
+    let base: u64 = p.image.base
+    let d: [u8] = p.dbg[0].pdb.symrec.view_of()
+    let seen: Set<u64> = Set.new()
+    let publics: Vec<u64> = []
+    let anchor: Vec<u8> = anchor_word(want)
+    // Data sizes need the type reader, which is filled in once the symbol records are done with.
+    let sized: Vec<(u64, u32)> = []
+    let at: u64 = 0
+    while at + 4 <= d.len() {
+        let len: u64 = read_u16(d, at)?.to_u64()
+        if len < 2 { break }
+        let kind: u16 = read_u16(d, at + 2)?
+        let next: u64 = at + len + 2
+        if kind == 0x110e {
+            publics.push(at)
+        } else if kind == 0x1125 || kind == 0x1127 || kind == 0x110c || kind == 0x110d {
+            let start: u64 = at + 14
+            let end: u64 = start
+            while end < next && d[end] != 0 {
+                end += 1
+            }
+            if contains_folded(d[start..end], want) && (limit == 0 || out.len() < limit) {
+                if kind == 0x1125 || kind == 0x1127 {
+                    let off: u64 = read_u32(d, at + 8)?.to_u64()
+                    let module: u16 = read_u16(d, at + 12)?
+                    if module > 0 {
+                        let m: Module = p.dbg[0].pdb.modules[module.to_u64() - 1]
+                        let h: Vec<u8> = p.dbg[0].pdb.msf.slice(pdb, m.stream, off, 40)?
+                        if is_proc_record(read_u16(h, 2)?) {
+                            let seg: u16 = read_u16(h, 36)?
+                            if p.dbg[0].pdb.rva(seg.to_u32(), read_u32(h, 32)?) is .Some(rva) && seen.insert(rva) {
+                                out.push(Hit { addr: base + rva, size: read_u32(h, 16)?.to_u64(), name: read_cstr(d, start)?, raw: "", kind: "func" })
+                            }
+                        }
+                    }
+                } else {
+                    let seg: u16 = read_u16(d, at + 12)?
+                    if p.dbg[0].pdb.rva(seg.to_u32(), read_u32(d, at + 8)?) is .Some(rva) && seen.insert(rva) {
+                        sized.push((out.len(), read_u32(d, at + 4)?))
+                        out.push(Hit { addr: base + rva, size: 0, name: read_cstr(d, start)?, raw: "", kind: "data" })
+                    }
+                }
+            }
+        }
+        at = next
+    }
+    for rec in publics {
+        if limit != 0 && out.len() >= limit { break }
+        let start: u64 = rec + 14
+        let end: u64 = start
+        while end < d.len() && d[end] != 0 {
+            end += 1
+        }
+        if anchor.len() > 0 && !contains_folded(d[start..end], anchor) { continue }
+        let .Some(sym) = p.dbg[0].pdb.public_at(rec)? else { continue }
+        if seen.contains(sym.rva) { continue }
+        let name: str = demangle(sym.name)
+        if !contains_folded(name, want) && !contains_folded(sym.name, want) { continue }
+        let size: u64 = 0
+        if sym.code && frame_of(p.image, base + sym.rva) is .Some(r) {
+            size = r.addr + r.size - (base + sym.rva)
+        }
+        let raw: str = if name == sym.name { "" } else { sym.name.clone() }
+        out.push(Hit { addr: base + sym.rva, size, name, raw, kind: if sym.code { "func" } else { "data" } })
+    }
+    for entry in sized {
+        let i: u64 = entry.0
+        let ti: u32 = entry.1
+        let size: u64 = p.dbg[0].size_of(pdb, ti)?
+        out[i].size = size
+    }
+}
+
+/// Symbols whose name contains `filter`, ignoring case (`limit` 0 = all).
+pub fn Program.search(mut p: Program, pdb: [u8], filter: str, limit: u64) -> Vec<Hit> needs { Cxx } fails { Fail } {
+    let want: Vec<u8> = folded(filter)
+    let out: Vec<Hit> = []
+    if !p.dbg.is_empty() {
+        pdb_search(mut p, pdb, want, limit, mut out)?
+    } else {
+        for s in p.syms {
+            if limit != 0 && out.len() >= limit { break }
+            let name: str = demangle(s.name)
+            if !contains_folded(name, want) && !contains_folded(s.name, want) { continue }
+            let raw: str = if name == s.name { "" } else { s.name.clone() }
+            out.push(Hit { addr: s.addr, size: s.size, name, raw, kind: if s.func { "func" } else { "data" } })
+        }
+    }
+    out.sort_by { a, b => a.addr.cmp(b.addr) }
+    out
+}

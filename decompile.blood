@@ -113,26 +113,43 @@ priv fn command(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [
     if code != B_COMMAND_RESPONSE {
         fail Fail { what: "lost sync with the native decompiler (burst $code where a response was due)" }
     }
+    // A response stream stays open across the queries the decompiler asks while it writes it.
+    let open: u8 = 0
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let error: std.bytes.Bytes = std.bytes.Bytes.new()
+    let warning: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
-        let t: u8 = n.rx.next_burst(mut n.child)?
-        if t == B_COMMAND_RESPONSE_END { break }
+        let t: u8 = if open == B_STRING {
+            n.rx.until_burst(mut n.child, mut body)?
+        } else if open == B_ERROR {
+            n.rx.until_burst(mut n.child, mut error)?
+        } else if open == B_WARNING {
+            n.rx.until_burst(mut n.child, mut warning)?
+        } else {
+            n.rx.next_burst(mut n.child)?
+        }
+        if t == B_COMMAND_RESPONSE_END {
+            break
+        }
         if t == B_QUERY {
             let query: Vec<u8> = n.rx.string(mut n.child)?
             let end: u8 = n.rx.next_burst(mut n.child)?
-            out.clear()
-            answer(mut s, mut p, bin, pdb, move query, mut out)?
             if end != B_QUERY + 1 {
                 fail Fail { what: "lost sync with the native decompiler (unterminated query)" }
             }
+            out.clear()
+            answer(mut s, mut p, bin, pdb, move query, mut out)?
             n.child.write_all(out.view_of())?
-        } else if t == B_STRING {
-            reply.body = n.rx.string_body(mut n.child, B_STRING_END)?
-        } else if t == B_ERROR {
-            let text: Vec<u8> = n.rx.string_body(mut n.child, B_ERROR_END)?
-            reply.error = std.text.from_utf8_lossy(text)
+        } else if t == B_STRING || t == B_ERROR {
+            open = t
         } else if t == B_WARNING {
-            let text: Vec<u8> = n.rx.string_body(mut n.child, B_WARNING_END)?
-            reply.warnings.push(std.text.from_utf8_lossy(text))
+            warning.clear()
+            open = t
+        } else if t == B_STRING_END || t == B_ERROR_END {
+            open = 0
+        } else if t == B_WARNING_END {
+            reply.warnings.push(std.text.from_utf8_lossy(warning.view_of()))
+            open = 0
         } else if t == B_EXCEPTION {
             let kind: Vec<u8> = n.rx.string(mut n.child)?
             let message: Vec<u8> = n.rx.string(mut n.child)?
@@ -141,6 +158,8 @@ priv fn command(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [
             fail Fail { what: "lost sync with the native decompiler (unexpected burst $t)" }
         }
     }
+    reply.body = std.bytes.Bytes.into_vec(move body)
+    reply.error = std.text.from_utf8_lossy(error.view_of())
     reply
 }
 

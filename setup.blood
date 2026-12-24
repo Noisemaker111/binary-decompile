@@ -8,7 +8,9 @@ const RELEASE_SHA256: str = "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f0
 
 priv fn tool(move argv: Vec<str>) -> str needs { std.sys.Process } fails { Fail, std.sys.IoError } {
     let name: str = argv[0].clone()
-    let out: std.sys.Output = std.sys.Process.run_status(std.sys.argv_command(argv))?
+    let command: std.sys.Command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    let out: std.sys.Output = std.sys.Process.run_status(command)?
     let ok: std.sys.Exit = .Code { code: 0 }
     if out.status != ok {
         fail Fail { what: "$name failed: ${out.stderr.trim()}" }

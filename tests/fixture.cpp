@@ -47,6 +47,10 @@ __attribute__((noinline)) int Pawn::Fire(int count) {
     return owner->Tick(0.5f);
 }
 
+// On Linux this is the x87 80-bit type, which the decompiler has to be told about.
+long double g_scale;
+__attribute__((noinline)) void Stretch() { g_scale = g_scale * 3; }
+
 Pawn g_pawn;
 
 extern "C" int start() {

@@ -45,6 +45,8 @@ pub fn core_types() -> Vec<Core> {
         Core { name: "uint16", size: 16, meta: "uint" },
         Core { name: "float", size: 4, meta: "float" },
         Core { name: "double", size: 8, meta: "float" },
+        Core { name: "float10", size: 10, meta: "float" },
+        Core { name: "float16", size: 16, meta: "float" },
     ]
 }
 

@@ -470,7 +470,18 @@ priv fn mapped_data(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], addr: 
 
 priv fn mapped_symbols(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], a: Addr, mut out: std.bytes.Bytes) needs { Cxx } fails { Fail } {
     let space: u32 = s.sleigh.sla.default_space
-    if a.space != space { return }
+    if a.space != space {
+        // No symbol lives in a register or temporary. Saying so lets the decompiler remember it
+        // instead of asking again at every use.
+        let e: Enc = Enc.new()
+        e.open(ELEM_HOLE)
+        e.space(AT_SPACE, a.space)
+        e.uint(AT_FIRST, a.offset)
+        e.uint(AT_LAST, a.offset)
+        e.close(ELEM_HOLE)
+        packed_reply(mut out, e)
+        return
+    }
     if p.image.imports.lookup(a.offset) is .Some(name) {
         let e: Enc = Enc.new()
         doc_open(mut e)

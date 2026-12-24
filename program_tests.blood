@@ -109,11 +109,12 @@ test "an ELF binary with symbols and no types" {
         build_elf(dir)?
         let bin: Vec<u8> = std.sys.Fs.read("$dir/fixture.elf")?
         let none: Vec<u8> = []
-        let code: Vec<str> = decompile_each(bin, none, ["Actor::Heal", "_ZN4Pawn4FireEi"])?
+        let code: Vec<str> = decompile_each(bin, none, ["Actor::Heal", "_ZN4Pawn4FireEi", "Stretch"])?
         expect(code[0], "Actor::Heal(longlong param_1,int param_2)")
         expect(code[0], "100")
         expect(code[1], "\"fired\"")
         expect(code[1], "g_total")
+        expect(code[2], "float10")
         }
     }
 }

@@ -1,0 +1,518 @@
+namespace binary_decompile
+
+// The type model over the PDB's type stream: forward references, sizes, C++ spellings and exact
+// class layouts.
+
+pub const LF_VTSHAPE: u16 = 0x000a
+pub const NO_OFFSET: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct Types {
+    tpi: Tpi
+    /// Forward reference -> definition.
+    defs: Map<u32, u32>
+}
+
+pub fn Types.open(p: Pdb, data: [u8]) -> Types fails { Fail } {
+    Types { tpi: Tpi.open(p.msf, data, 2)?, defs: Map.new() }
+}
+
+pub fn Types.record(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Rec fails { Fail } {
+    t.tpi.record(p.msf, data, ti)?
+}
+
+pub fn Types.members(mut t: Types, p: Pdb, data: [u8], list: u32) -> Vec<Member> fails { Fail } {
+    if list == 0 { return [] }
+    t.tpi.members(p.msf, data, list)?
+}
+
+/// The definition behind a forward reference (other indices are returned unchanged). A type the
+/// program only ever declares stays a forward reference.
+pub fn Types.define(mut t: Types, p: Pdb, data: [u8], ti: u32) -> u32 fails { Fail } {
+    if ti < 0x1000 { return ti }
+    if t.defs.lookup(ti) is .Some(d) { return d }
+    let r: Rec = t.record(p, data, ti)?
+    if !is_udt(r.kind) { return ti }
+    let u: Udt = Udt.parse(r)?
+    if !u.fwdref { return ti }
+    let key: str = if u.scoped && u.unique.len() > 0 { u.unique.clone() } else { u.name.clone() }
+    let found: u32 = ti
+    for c in t.tpi.named(p.msf, data, key)? {
+        let cr: Rec = t.record(p, data, c)?
+        if !is_udt(cr.kind) { continue }
+        let cu: Udt = Udt.parse(cr)?
+        if !cu.fwdref && cu.name == u.name && cu.unique == u.unique {
+            found = c
+        }
+    }
+    t.defs.insert(ti, found)
+    found
+}
+
+pub fn Types.udt(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Udt fails { Fail } {
+    let d: u32 = t.define(p, data, ti)?
+    let r: Rec = t.record(p, data, d)?
+    if !is_udt(r.kind) {
+        fail Fail { what: "PDB type 0x${hex(d.to_u64())} is not a class, struct, union or enum" }
+    }
+    Udt.parse(r)?
+}
+
+priv fn squeeze(s: str) -> str {
+    s.replace(" ", "")
+}
+
+/// Definitions of the class, struct, union or enum spelled `name`.
+pub fn Types.find(mut t: Types, p: Pdb, data: [u8], name: str) -> Vec<u32> fails { Fail } {
+    let out: Vec<u32> = []
+    for c in t.tpi.named(p.msf, data, name)? {
+        let r: Rec = t.record(p, data, c)?
+        if !is_udt(r.kind) { continue }
+        let u: Udt = Udt.parse(r)?
+        if !u.fwdref && u.name == name {
+            out.push(c)
+        }
+    }
+    if !out.is_empty() { return out }
+    // Spacing differs between compilers (`A<B,C> >` and `A<B, C>>`), and function-local types are
+    // hashed by their decorated names: compare every record.
+    let want: str = squeeze(name)
+    for ti in t.tpi.begin..t.tpi.end {
+        let r: Rec = t.record(p, data, ti)?
+        if !is_udt(r.kind) { continue }
+        let u: Udt = Udt.parse(r)?
+        if !u.fwdref && squeeze(u.name) == want {
+            out.push(ti)
+        }
+    }
+    out
+}
+
+/// Up to `limit` defined type names containing `text`, for "did you mean".
+pub fn Types.similar(mut t: Types, p: Pdb, data: [u8], text: str, limit: u64) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for ti in t.tpi.begin..t.tpi.end {
+        if out.len() >= limit { break }
+        let r: Rec = t.record(p, data, ti)?
+        if !is_udt(r.kind) { continue }
+        let u: Udt = Udt.parse(r)?
+        if !u.fwdref && u.name.contains(text) && !seen.contains(u.name.clone()) {
+            seen.insert(u.name.clone())
+            out.push(u.name.clone())
+        }
+    }
+    out
+}
+
+// ---- Simple (built-in) types ----
+
+pub fn simple_base(kind: u32) -> str fails { Fail } {
+    if kind == 0x03 { return "void" }
+    if kind == 0x00 { return "..." }
+    if kind == 0x08 { return "HRESULT" }
+    if kind == 0x10 || kind == 0x68 { return "signed char" }
+    if kind == 0x20 || kind == 0x69 { return "unsigned char" }
+    if kind == 0x70 { return "char" }
+    if kind == 0x71 { return "wchar_t" }
+    if kind == 0x7a { return "char16_t" }
+    if kind == 0x7b { return "char32_t" }
+    if kind == 0x7c { return "char8_t" }
+    if kind == 0x11 || kind == 0x72 { return "short" }
+    if kind == 0x21 || kind == 0x73 { return "unsigned short" }
+    if kind == 0x12 { return "long" }
+    if kind == 0x22 { return "unsigned long" }
+    if kind == 0x74 { return "int" }
+    if kind == 0x75 { return "unsigned int" }
+    if kind == 0x13 || kind == 0x76 { return "__int64" }
+    if kind == 0x23 || kind == 0x77 { return "unsigned __int64" }
+    if kind == 0x14 || kind == 0x78 { return "__int128" }
+    if kind == 0x24 || kind == 0x79 { return "unsigned __int128" }
+    if kind == 0x40 { return "float" }
+    if kind == 0x41 { return "double" }
+    if kind == 0x42 { return "long double" }
+    if kind == 0x46 { return "__half" }
+    if kind == 0x30 { return "bool" }
+    if kind == 0x31 { return "__bool16" }
+    if kind == 0x32 { return "__bool32" }
+    if kind == 0x33 { return "__bool64" }
+    fail Fail { what: "unsupported built-in PDB type 0x${hex(kind.to_u64())}" }
+}
+
+pub fn simple_base_size(kind: u32) -> u64 fails { Fail } {
+    let _ = simple_base(kind)?
+    if kind == 0x03 || kind == 0x00 { return 0 }
+    if kind == 0x10 || kind == 0x20 || kind == 0x68 || kind == 0x69 || kind == 0x70 || kind == 0x7c || kind == 0x30 { return 1 }
+    if kind == 0x11 || kind == 0x21 || kind == 0x72 || kind == 0x73 || kind == 0x71 || kind == 0x7a || kind == 0x31 || kind == 0x46 { return 2 }
+    if kind == 0x08 || kind == 0x12 || kind == 0x22 || kind == 0x74 || kind == 0x75 || kind == 0x7b || kind == 0x40 || kind == 0x32 { return 4 }
+    if kind == 0x14 || kind == 0x24 || kind == 0x78 || kind == 0x79 { return 16 }
+    8
+}
+
+pub const T_NULLPTR: u32 = 0x0103
+
+/// Size of the pointer a simple type index encodes, or 0 when it is not a pointer.
+pub fn simple_pointer(ti: u32) -> u64 fails { Fail } {
+    if ti == T_NULLPTR { return 0 }
+    let mode: u32 = (ti >> 8) & 0xf
+    if mode == 0 { return 0 }
+    if mode == 4 || mode == 5 { return 4 }
+    if mode == 6 { return 8 }
+    fail Fail { what: "unsupported 16-bit pointer type 0x${hex(ti.to_u64())}" }
+}
+
+// ---- Compound records ----
+
+@derive(Copy)
+pub struct PointerRec {
+    target: u32
+    attr: u32
+    /// Containing class of a pointer to member.
+    class: u32
+}
+
+pub fn parse_pointer(r: Rec) -> PointerRec fails { Fail } {
+    let d: [u8] = r.data
+    let target: u32 = read_u32(d, 0)?
+    let attr: u32 = read_u32(d, 4)?
+    let mode: u32 = (attr >> 5) & 7
+    let class: u32 = if mode == 2 || mode == 3 { read_u32(d, 8)? } else { 0 }
+    PointerRec { target, attr, class }
+}
+
+pub struct Signature {
+    ret: u32
+    params: Vec<u32>
+    class: u32
+    /// The `this` pointer type of a non-static member function, else 0.
+    this: u32
+    cc: u8
+    attrs: u8
+    variadic: bool
+}
+
+pub fn Types.signature(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Signature fails { Fail } {
+    let r: Rec = t.record(p, data, ti)?
+    let d: [u8] = r.data
+    let s: Signature = Signature { ret: 0, params: [], class: 0, this: 0, cc: 0, attrs: 0, variadic: false }
+    let list: u32 = 0
+    if r.kind == LF_PROCEDURE {
+        s.ret = read_u32(d, 0)?
+        s.cc = d[4]
+        s.attrs = d[5]
+        list = read_u32(d, 8)?
+    } else if r.kind == LF_MFUNCTION {
+        s.ret = read_u32(d, 0)?
+        s.class = read_u32(d, 4)?
+        s.this = read_u32(d, 8)?
+        s.cc = d[12]
+        s.attrs = d[13]
+        list = read_u32(d, 16)?
+    } else {
+        fail Fail { what: "PDB type 0x${hex(ti.to_u64())} is not a function type" }
+    }
+    let a: Rec = t.record(p, data, list)?
+    if a.kind != LF_ARGLIST {
+        fail Fail { what: "PDB argument list 0x${hex(list.to_u64())} has the wrong kind" }
+    }
+    let count: u32 = read_u32(a.data, 0)?
+    for i in 0..count.to_u64() {
+        let at: u32 = read_u32(a.data, 4 + i * 4)?
+        if at == 0 {
+            s.variadic = true
+        } else {
+            s.params.push(at)
+        }
+    }
+    s
+}
+
+priv fn kind_of(mut t: Types, p: Pdb, data: [u8], ti: u32) -> u16 fails { Fail } {
+    if ti < 0x1000 { return 0 }
+    let r: Rec = t.record(p, data, ti)?
+    r.kind
+}
+
+pub fn Types.size_of(mut t: Types, p: Pdb, data: [u8], ti: u32) -> u64 fails { Fail } {
+    if ti < 0x1000 {
+        if ti == T_NULLPTR { return 8 }
+        let ptr: u64 = simple_pointer(ti)?
+        return if ptr != 0 { ptr } else { simple_base_size(ti & 0xff)? }
+    }
+    let r: Rec = t.record(p, data, ti)?
+    if r.kind == LF_MODIFIER || r.kind == LF_BITFIELD {
+        return t.size_of(p, data, read_u32(r.data, 0)?)?
+    }
+    if r.kind == LF_POINTER {
+        let q: PointerRec = parse_pointer(r)?
+        return ((q.attr >> 13) & 0x3f).to_u64()
+    }
+    if r.kind == LF_ARRAY {
+        let c: Cur = Cur { at: 8 }
+        return numeric(r.data, mut c)?
+    }
+    if is_udt(r.kind) {
+        let u: Udt = t.udt(p, data, ti)?
+        if u.kind == LF_ENUM {
+            return t.size_of(p, data, u.base)?
+        }
+        return u.size
+    }
+    0
+}
+
+priv fn join(move base: str, name: str) -> str {
+    if name.len() > 0 {
+        base.push(" ")
+        base.push(name)
+    }
+    base
+}
+
+priv fn spell_function(mut t: Types, p: Pdb, data: [u8], ti: u32, name: str, depth: u32) -> str fails { Fail } {
+    let s: Signature = t.signature(p, data, ti)?
+    let out: str = spell(mut t, p, data, s.ret, "", depth)?
+    out.push(" ")
+    out.push(name)
+    out.push("(")
+    for i in 0..s.params.len() {
+        if i > 0 { out.push(", ") }
+        out.push(spell(mut t, p, data, s.params[i], "", depth)?)
+    }
+    if s.variadic {
+        if !s.params.is_empty() { out.push(", ") }
+        out.push("...")
+    }
+    out.push(")")
+    out
+}
+
+priv fn spell(mut t: Types, p: Pdb, data: [u8], ti: u32, name: str, depth: u32) -> str fails { Fail } {
+    if depth > 40 {
+        fail Fail { what: "PDB type 0x${hex(ti.to_u64())} refers to itself" }
+    }
+    let deeper: u32 = depth + 1
+    if ti < 0x1000 {
+        if ti == T_NULLPTR { return join("std::nullptr_t", name) }
+        let base: str = simple_base(ti & 0xff)?
+        if simple_pointer(ti)? != 0 { base.push("*") }
+        return join(move base, name)
+    }
+    let r: Rec = t.record(p, data, ti)?
+    if r.kind == LF_POINTER {
+        let q: PointerRec = parse_pointer(r)?
+        let mode: u32 = (q.attr >> 5) & 7
+        let star: str = "*"
+        if mode == 1 { star = "&" }
+        if mode == 4 { star = "&&" }
+        if mode == 2 || mode == 3 {
+            star = spell(mut t, p, data, q.class, "", deeper)?
+            star.push("::*")
+        }
+        let is_const: bool = (q.attr & 0x400) != 0
+        let target: u16 = kind_of(mut t, p, data, q.target)?
+        if target == LF_PROCEDURE || target == LF_MFUNCTION {
+            let inner: str = "("
+            inner.push(star)
+            if is_const { inner.push(" const") }
+            if name.len() > 0 {
+                if is_const { inner.push(" ") }
+                inner.push(name)
+            }
+            inner.push(")")
+            return spell_function(mut t, p, data, q.target, inner, deeper)?
+        }
+        if target == LF_ARRAY {
+            let inner: str = "(${star}${name})"
+            return spell(mut t, p, data, q.target, inner, deeper)?
+        }
+        let base: str = spell(mut t, p, data, q.target, "", deeper)?
+        if mode == 2 || mode == 3 { base.push(" ") }
+        base.push(star)
+        if is_const { base.push(" const") }
+        return join(move base, name)
+    }
+    if r.kind == LF_MODIFIER {
+        let under: u32 = read_u32(r.data, 0)?
+        let flags: u16 = read_u16(r.data, 4)?
+        let words: str = ""
+        if (flags & 1) != 0 { words.push("const ") }
+        if (flags & 2) != 0 { words.push("volatile ") }
+        words.push(spell(mut t, p, data, under, name, deeper)?)
+        return words
+    }
+    if r.kind == LF_ARRAY {
+        let dims: str = name.clone()
+        let cur: u32 = ti
+        for level in 0u32..17u32 {
+            if level == 16 { fail Fail { what: "PDB array type nests too deeply" } }
+            if cur < 0x1000 { break }
+            let ar: Rec = t.record(p, data, cur)?
+            if ar.kind != LF_ARRAY { break }
+            let elem: u32 = read_u32(ar.data, 0)?
+            let c: Cur = Cur { at: 8 }
+            let total: u64 = numeric(ar.data, mut c)?
+            let each: u64 = t.size_of(p, data, elem)?
+            if each == 0 {
+                dims.push("[]")
+            } else {
+                dims.push("[${total / each}]")
+            }
+            cur = elem
+        }
+        return spell(mut t, p, data, cur, dims, deeper)?
+    }
+    if r.kind == LF_PROCEDURE || r.kind == LF_MFUNCTION {
+        return spell_function(mut t, p, data, ti, name, deeper)?
+    }
+    if r.kind == LF_BITFIELD {
+        return spell(mut t, p, data, read_u32(r.data, 0)?, name, deeper)?
+    }
+    if r.kind == LF_VTSHAPE {
+        return join("__vtshape", name)
+    }
+    if is_udt(r.kind) {
+        let u: Udt = Udt.parse(r)?
+        return join(u.name.clone(), name)
+    }
+    fail Fail { what: "unsupported PDB type record 0x${hex(r.kind.to_u64())} at index 0x${hex(ti.to_u64())}" }
+}
+
+/// The C++ declaration of `name` with type `ti` (or just the type when `name` is empty).
+pub fn Types.decl(mut t: Types, p: Pdb, data: [u8], ti: u32, name: str) -> str fails { Fail } {
+    spell(mut t, p, data, ti, name, 0)?
+}
+
+// ---- Layout ----
+
+pub const FIELD_MEMBER: u8 = 0
+pub const FIELD_BASE: u8 = 1
+pub const FIELD_VBASE: u8 = 2
+pub const FIELD_VFPTR: u8 = 6
+
+pub struct Field {
+    kind: u8
+    offset: u64
+    size: u64
+    /// Bit position and width of a bitfield; `bits` is 0 otherwise.
+    bit: u32
+    bits: u32
+    /// Type index (for bitfields, the storage type).
+    ti: u32
+    name: str
+    /// The class that declares the field.
+    from: str
+    /// How deep in the base chain `from` sits (0 = the class asked for).
+    depth: u32
+}
+
+pub struct Layout {
+    ti: u32
+    kind: u16
+    name: str
+    size: u64
+    fields: Vec<Field>
+}
+
+priv fn flatten(mut t: Types, p: Pdb, data: [u8], u: Udt, at: u64, depth: u32, mut out: Vec<Field>) fails { Fail } {
+    if depth > 64 {
+        fail Fail { what: "class ${u.name} inherits from itself" }
+    }
+    for m in t.members(p, data, u.fields)? {
+        if m.kind == 1 || m.kind == 2 {
+            let bt: u32 = t.define(p, data, m.ti)?
+            let b: Udt = t.udt(p, data, bt)?
+            let virt: bool = m.kind == 2
+            out.push(Field {
+                kind: if virt { FIELD_VBASE } else { FIELD_BASE },
+                offset: if virt { NO_OFFSET } else { at + m.offset },
+                size: b.size,
+                bit: 0,
+                bits: 0,
+                ti: bt,
+                name: b.name.clone(),
+                from: u.name.clone(),
+                depth,
+            })
+            if !virt {
+                flatten(mut t, p, data, b, at + m.offset, depth + 1, mut out)?
+            }
+        } else if m.kind == 6 {
+            out.push(Field { kind: FIELD_VFPTR, offset: at, size: 8, bit: 0, bits: 0, ti: m.ti, name: "__vfptr", from: u.name.clone(), depth })
+        } else if m.kind == 0 {
+            let ty: u32 = m.ti
+            let bit: u32 = 0
+            let bits: u32 = 0
+            if ty >= 0x1000 {
+                let r: Rec = t.record(p, data, ty)?
+                if r.kind == LF_BITFIELD {
+                    ty = read_u32(r.data, 0)?
+                    bits = r.data[4].to_u32()
+                    bit = r.data[5].to_u32()
+                }
+            }
+            let size: u64 = t.size_of(p, data, ty)?
+            out.push(Field { kind: FIELD_MEMBER, offset: at + m.offset, size, bit, bits, ti: ty, name: m.name.clone(), from: u.name.clone(), depth })
+        }
+    }
+}
+
+/// Every field of the class `ti`, inherited ones included, in declaration order.
+pub fn Types.layout(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Layout fails { Fail } {
+    let d: u32 = t.define(p, data, ti)?
+    let u: Udt = t.udt(p, data, d)?
+    if u.fwdref {
+        fail Fail { what: "${u.name} is only declared in this PDB, never defined" }
+    }
+    let fields: Vec<Field> = []
+    if u.kind != LF_ENUM {
+        flatten(mut t, p, data, u, 0, 0, mut fields)?
+    }
+    let size: u64 = t.size_of(p, data, d)?
+    Layout { ti: d, kind: u.kind, name: u.name.clone(), size, fields }
+}
+
+pub struct Enumerator {
+    name: str
+    value: u64
+}
+
+pub fn Types.enumerators(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Vec<Enumerator> fails { Fail } {
+    let u: Udt = t.udt(p, data, ti)?
+    let out: Vec<Enumerator> = []
+    for m in t.members(p, data, u.fields)? {
+        if m.kind == 5 {
+            out.push(Enumerator { name: m.name.clone(), value: m.offset })
+        }
+    }
+    out
+}
+
+pub struct Slot {
+    offset: u64
+    name: str
+}
+
+/// Virtual table slots of the primary vtable: methods this class and its offset-0 bases introduce.
+pub fn Types.vtable(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Vec<Slot> fails { Fail } {
+    let out: Vec<Slot> = []
+    let seen: Set<u64> = Set.new()
+    let cur: u32 = t.define(p, data, ti)?
+    for _ in 0u32..64u32 {
+        let u: Udt = t.udt(p, data, cur)?
+        if u.fwdref { break }
+        let primary: u32 = 0
+        for m in t.members(p, data, u.fields)? {
+            if m.kind == 1 && m.offset == 0 && primary == 0 {
+                primary = m.ti
+            } else if m.kind == 4 && m.vslot != NONE {
+                let off: u64 = m.vslot.to_u64()
+                if seen.insert(off) {
+                    out.push(Slot { offset: off, name: m.name.clone() })
+                }
+            }
+        }
+        if primary == 0 { break }
+        cur = t.define(p, data, primary)?
+    }
+    out
+}

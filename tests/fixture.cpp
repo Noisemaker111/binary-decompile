@@ -53,9 +53,17 @@ __attribute__((noinline)) void Stretch() { g_scale = g_scale * 3; }
 
 Pawn g_pawn;
 
+// Never comes back, under a name no list knows: only its code says so.
+__attribute__((noinline)) void Halt() { __builtin_trap(); }
+
+__attribute__((noinline)) int Checked(int v) {
+    if (v < 0) Halt();
+    return v * 7;
+}
+
 extern "C" int start() {
     g_pawn.owner = &g_pawn;
     Vec3 at = g_pawn.Location();
     g_pawn.Destroy();
-    return g_pawn.Fire(3) + static_cast<int>(at.x);
+    return Checked(g_pawn.Fire(3)) + static_cast<int>(at.x);
 }

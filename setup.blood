@@ -62,6 +62,7 @@ pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, 
         let entries: Vec<str> = [
             "$root/Features/Decompiler/os/win_x86_64/decompile.exe",
             "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
+            "$root/Features/Base/data/ElfFunctionsThatDoNotReturn", "$root/Features/Base/data/PEFunctionsThatDoNotReturn",
         ]
         let list: str = std.text.join(entries, "','")
         let ps: str = "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
@@ -79,6 +80,7 @@ pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, 
             "unzip", "-o", "-q", "-j", zip.clone(),
             "$root/Features/Decompiler/os/linux_x86_64/decompile",
             "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
+            "$root/Features/Base/data/ElfFunctionsThatDoNotReturn", "$root/Features/Base/data/PEFunctionsThatDoNotReturn",
             "-d", dir.clone(),
         ])?
         let _ = tool(["chmod", "755", "$dir/decompile"])?

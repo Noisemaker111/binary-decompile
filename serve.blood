@@ -10,6 +10,11 @@ pub struct Session {
     pcode: Pcode
     abi: Abi
     types: TypeState
+    flows: Flows
+    libc: Libc
+    /// Bounds of the function being decompiled.
+    entry: u64 = 0
+    end: u64 = 0
 }
 
 struct Addr {
@@ -98,7 +103,7 @@ priv fn enc_varnode(mut e: Enc, v: VData) {
     attr_addr(mut e, v.space, v.offset, v.size.to_u64())
 }
 
-priv fn get_pcode(mut s: Session, p: Program, bin: [u8], a: Addr, mut out: std.bytes.Bytes) fails { Fail } {
+priv fn get_pcode(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], a: Addr, mut out: std.bytes.Bytes) needs { Cxx } fails { Fail } {
     let bytes: Vec<u8> = []
     let got: u64 = p.image.copy_at(bin, a.offset, 16, mut bytes)
     if got == 0 {
@@ -106,6 +111,7 @@ priv fn get_pcode(mut s: Session, p: Program, bin: [u8], a: Addr, mut out: std.b
     }
     s.sleigh.decode(mut s.insn, a.offset, bytes)?
     s.sleigh.pcode(mut s.insn, mut s.pcode)?
+    let tail: bool = tail_call(mut s, mut p, pdb, a.offset)?
     let e: Enc = Enc.new()
     e.open(ELEM_INST)
     e.int(AT_OFFSET, s.insn.length.to_i64())
@@ -131,6 +137,7 @@ priv fn get_pcode(mut s: Session, p: Program, bin: [u8], a: Addr, mut out: std.b
         }
         e.close(ELEM_OP)
     }
+    if tail { enc_op(mut e, 10, .None, [VData { space: 0, offset: 0, size: 8 }], .None) }
     e.close(ELEM_INST)
     packed_reply(mut out, e)
 }
@@ -245,8 +252,61 @@ priv fn param_symbol(mut e: Enc, mut s: Session, mut d: Debug, data: [u8], q: Pa
     e.close(ELEM_MAPSYM)
 }
 
-/// `<function>` for `f`, with its PDB prototype when one is recorded.
-priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], f: Func) fails { Fail } {
+priv fn enc_code_type(mut e: Enc, code: str) {
+    if code.starts_with("*") {
+        enc_pointer_open(mut e, 8)
+        enc_code_type(mut e, code[1..code.len()].clone())
+        e.close(ELEM_TYPE)
+        return
+    }
+    let names: [(str, str); 12] = [
+        ("v", "void"), ("b", "bool"), ("c", "char"), ("C", "uchar"), ("s", "short"), ("S", "ushort"),
+        ("i", "int"), ("u", "uint"), ("l", "longlong"), ("L", "ulonglong"), ("f", "float"), ("d", "double"),
+    ]
+    for n in names {
+        if n.0 == code { enc_core(mut e, n.1) }
+    }
+}
+
+/// An imported function: named by its GOT slot or by the PLT stub that jumps through it.
+priv fn imported(p: Program, addr: u64) -> bool {
+    if p.image.imports.contains(addr) { return true }
+    let .Some(i) = p.image.section_of(addr) else { return false }
+    p.image.sections[i].name.starts_with(".plt")
+}
+
+/// The parameter symbols of a C library prototype.
+priv fn lib_params(mut e: Enc, s: Session, l: LibProto) {
+    for i in 0..l.params.len() {
+        let q: view LibParam = l.params[i]
+        e.open(ELEM_MAPSYM)
+        e.open(ELEM_SYMBOL)
+        e.text(AT_NAME, q.name)
+        e.boolean(AT_TYPELOCK, true)
+        e.boolean(AT_NAMELOCK, true)
+        e.int(AT_CAT, 0)
+        e.uint(AT_INDEX, i)
+        enc_code_type(mut e, q.code)
+        e.close(ELEM_SYMBOL)
+        e.open(ELEM_ADDR)
+        if q.stack {
+            e.stack_space(AT_SPACE)
+        } else {
+            e.space(AT_SPACE, s.sleigh.sla.register_space)
+        }
+        e.uint(AT_OFFSET, q.offset)
+        e.int(AT_SIZE, q.size.to_i64())
+        e.close(ELEM_ADDR)
+        e.open(ELEM_RANGELIST)
+        e.close(ELEM_RANGELIST)
+        e.close(ELEM_MAPSYM)
+    }
+}
+
+/// `<function>` for `f`, with its PDB prototype when one is recorded, or the C library's for an
+/// ELF import.
+priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, bin: [u8], pdb: [u8], f: Func) needs { Cxx } fails { Fail } {
+    let never: bool = s.never_returns(mut p, bin, pdb, f, 0)?
     let typed: bool = f.ti != 0 && !p.dbg.is_empty()
     let proto: Vec<Proto> = []
     if typed {
@@ -257,12 +317,16 @@ priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], 
         }
         proto.push(move built)
     }
+    let lib: Vec<LibProto> = []
+    if !typed && !p.image.pe && imported(p, f.addr) && s.libc.proto(f.name) is .Some(l) {
+        lib.push(l.clone())
+    }
     let space: u32 = s.sleigh.sla.default_space
     e.open(ELEM_FUNCTION)
     e.uint(AT_ID, 0x1000_0000_0000_0000 | f.addr)
     e.text(AT_NAME, f.name)
     e.int(AT_SIZE, std.num.max(f.size, 1u64).to_i64())
-    if never_returns(f.name) { e.boolean(AT_NORETURN, true) }
+    if never { e.boolean(AT_NORETURN, true) }
     attr_addr(mut e, space, f.addr, 0)
     e.open(ELEM_LOCALDB)
     e.boolean(AT_LOCK, false)
@@ -280,6 +344,7 @@ priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], 
             param_symbol(mut e, mut s, mut p.dbg[0], pdb, proto[0].params[i], i)?
         }
     }
+    if !lib.is_empty() { lib_params(mut e, s, lib[0]) }
     e.close(ELEM_SYMBOLLIST)
     e.close(ELEM_SCOPE)
     e.close(ELEM_LOCALDB)
@@ -293,8 +358,13 @@ priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], 
         if proto[0].params.is_empty() && !proto[0].variadic { e.boolean(AT_VOIDLOCK, true) }
     } else {
         e.text(AT_MODEL, if p.image.pe { "__fastcall" } else { "__stdcall" })
+        if !lib.is_empty() {
+            e.boolean(AT_MODELLOCK, true)
+            if lib[0].variadic { e.boolean(AT_DOTDOTDOT, true) }
+            if lib[0].params.is_empty() && !lib[0].variadic { e.boolean(AT_VOIDLOCK, true) }
+        }
     }
-    if never_returns(f.name) { e.boolean(AT_NORETURN, true) }
+    if never { e.boolean(AT_NORETURN, true) }
     e.open(ELEM_RETURNSYM)
     if typed {
         e.boolean(AT_TYPELOCK, true)
@@ -314,6 +384,16 @@ priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], 
         } else {
             enc_type(mut e, mut p.dbg[0], pdb, proto[0].ret)?
         }
+    } else if !lib.is_empty() {
+        e.boolean(AT_TYPELOCK, true)
+        e.open(ELEM_ADDR)
+        if lib[0].ret != "v" {
+            e.space(AT_SPACE, s.sleigh.sla.register_space)
+            e.uint(AT_OFFSET, lib[0].ret_offset)
+            e.int(AT_SIZE, code_size(lib[0].ret).to_i64())
+        }
+        e.close(ELEM_ADDR)
+        if lib[0].ret == "v" { enc_void(mut e) } else { enc_code_type(mut e, lib[0].ret) }
     } else {
         e.open(ELEM_ADDR)
         e.close(ELEM_ADDR)
@@ -511,17 +591,17 @@ priv fn mapped_symbols(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], a: 
     }
     let e: Enc = Enc.new()
     doc_open(mut e)
-    function_element(mut e, mut s, mut p, pdb, f)?
+    function_element(mut e, mut s, mut p, bin, pdb, f)?
     doc_close(mut e, space, f.addr, std.num.max(f.size, 1u64))
     packed_reply(mut out, e)
 }
 
-priv fn external_ref(mut s: Session, mut p: Program, pdb: [u8], a: Addr, mut out: std.bytes.Bytes) fails { Fail } {
+priv fn external_ref(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], a: Addr, mut out: std.bytes.Bytes) needs { Cxx } fails { Fail } {
     let .Some(name) = p.image.imports.lookup(a.offset) else { return }
     let f: Func = Func { addr: a.offset, size: 1, name, ti: 0, params: [], thunk: false }
     let e: Enc = Enc.new()
     doc_open(mut e)
-    function_element(mut e, mut s, mut p, pdb, f)?
+    function_element(mut e, mut s, mut p, bin, pdb, f)?
     doc_close(mut e, s.sleigh.sla.default_space, a.offset, 1)
     packed_reply(mut out, e)
 }
@@ -571,7 +651,7 @@ pub fn answer(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], move query: 
     burst(mut out, B_QUERY_RESPONSE)
     if cmd == CMD_GETPCODE {
         let a: Addr = read_addr(mut q)?
-        get_pcode(mut s, p, bin, a, mut out)?
+        get_pcode(mut s, mut p, bin, pdb, a, mut out)?
     } else if cmd == CMD_GETCALLFIXUP {
         let args: Args = read_args(mut q)?
         // `<context>` holds the address of the call being replaced.
@@ -595,7 +675,7 @@ pub fn answer(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], move query: 
         mapped_symbols(mut s, mut p, bin, pdb, a, mut out)?
     } else if cmd == CMD_GETEXTERNALREF {
         let a: Addr = read_addr(mut q)?
-        external_ref(mut s, mut p, pdb, a, mut out)?
+        external_ref(mut s, mut p, bin, pdb, a, mut out)?
     } else if cmd == CMD_GETDATATYPE {
         let args: Args = read_args(mut q)?
         data_type(mut s, mut p, pdb, args.id, mut out)?

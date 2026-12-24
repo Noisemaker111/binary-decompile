@@ -156,19 +156,6 @@ pub fn build_proto(mut d: Debug, data: [u8], abi: Abi, ti: u32, recorded: Vec<st
     out
 }
 
-/// Runtime functions that never return.
-pub fn never_returns(name: str) -> bool {
-    let names: [str; 17] = [
-        "abort", "exit", "_exit", "quick_exit", "ExitProcess", "__report_gsfailure", "__report_rangecheckfailure",
-        "_CxxThrowException", "__cxa_throw", "__cxa_rethrow", "__stack_chk_fail", "__assert_fail", "longjmp",
-        "std::_Xlength_error", "std::_Xout_of_range", "std::_Xbad_alloc", "std::terminate",
-    ]
-    for n in names {
-        if name == n { return true }
-    }
-    false
-}
-
 /// The compiler-spec call fixup that replaces calls to this runtime helper, or empty.
 pub fn call_fixup(name: str) -> str {
     if name == "__chkstk" || name == "__chkstk2" || name == "___chkstk_ms" || name == "_alloca_probe" || name == "_alloca_probe2" {

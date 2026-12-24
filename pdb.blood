@@ -115,6 +115,8 @@ pub struct Proc {
     thunk: bool
     module: u32
     at: u64
+    /// CodeView `CV_PFLAG_NEVER`.
+    noreturn: bool = false
 }
 
 pub struct Public {
@@ -416,6 +418,7 @@ pub fn Pdb.proc_at(p: Pdb, syms: [u8], module: u32, at: u64) -> Option<Proc> fai
             thunk: false,
             module,
             at,
+            noreturn: (syms[at + 38] & 0x08) != 0,
         })
     } else if kind == 0x1102 {
         let off: u32 = read_u32(syms, at + 16)?

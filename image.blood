@@ -25,7 +25,7 @@ pub struct Image {
     sections: Vec<Sec>
     /// IAT / GOT slot address -> imported name.
     imports: Map<u64, str>
-    /// PE `.pdata` function ranges, sorted by address.
+    /// Function ranges from PE `.pdata` or ELF `.eh_frame`, sorted by address.
     frames: Vec<Range>
 }
 
@@ -103,7 +103,10 @@ priv fn load_pe(data: [u8]) -> Image fails { Fail } {
             for i in 0..(size / 12).to_u64() {
                 let begin: u32 = read_u32(data, at + i * 12)?
                 let end: u32 = read_u32(data, at + i * 12 + 4)?
-                if begin != 0 && end > begin {
+                // Unwind info flagged as chained describes a later piece of the function before it.
+                let info: u32 = read_u32(data, at + i * 12 + 8)?
+                let chained: bool = (info & 1) != 0 || (data[img.offset_of(base + info.to_u64())?] >> 3) & 4 != 0
+                if begin != 0 && end > begin && !chained {
                     img.frames.push(Range { addr: base + begin.to_u64(), size: (end - begin).to_u64() })
                 }
             }
@@ -160,6 +163,14 @@ priv fn load_elf(data: [u8]) -> Image fails { Fail } {
     }
     if img.sections.is_empty() {
         fail Fail { what: "ELF has no section headers (fully stripped headers are not supported)" }
+    }
+    for i in 0..img.sections.len() {
+        let s: view Sec = img.sections[i]
+        if s.name != ".eh_frame" || s.off + s.filesz > data.len() { continue }
+        let off: u64 = s.off
+        let filesz: u64 = s.filesz
+        let addr: u64 = s.addr
+        eh_frames(data[off..off + filesz], addr, mut img.frames)?
     }
     // GOT slots filled by the dynamic linker name the imports.
     for h in elf.shdrs {

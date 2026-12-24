@@ -17,9 +17,11 @@ public class Decompile extends GhidraScript {
     public void run() throws Exception {
         String[] args = getScriptArgs();
         int repeats = Integer.parseInt(args[2]);
-        // Ghidra loads a position-independent ELF at 0x100000; other ELFs keep their own addresses.
+        // PE addresses are RVAs on the image base. Ghidra loads a position-independent ELF at
+        // 0x100000; other ELFs keep their own addresses.
         long image = currentProgram.getImageBase().getOffset();
-        long base = image == 0x100000L ? image : 0;
+        boolean pe = currentProgram.getExecutableFormat().startsWith("Portable");
+        long base = pe || image == 0x100000L ? image : 0;
         DecompInterface decompiler = new DecompInterface();
         decompiler.openProgram(currentProgram);
         try (PrintWriter out = new PrintWriter(args[1])) {

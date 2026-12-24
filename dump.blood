@@ -399,11 +399,12 @@ priv fn push_failure(mut done: Done, rva: u64, what: str) {
     done.errors.push(line)
 }
 
-/// Every function's C in address order, written as soon as everything before it is.
-pub fn dump_code(bin: [u8], pdb: [u8], depth: u32) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+/// The C of the functions at `wanted` in that order, or of every function in address order when it
+/// is empty, written as soon as everything before it is.
+pub fn dump_code(bin: [u8], pdb: [u8], depth: u32, move wanted: Vec<u64>) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
     let kit: Kit = Kit.locate()?
-    let addrs: Vec<u64> = []
-    {
+    let addrs: Vec<u64> = wanted
+    if addrs.is_empty() {
         let p: Program = Program.load(bin, pdb)?
         addrs = every_function(mut p, pdb)?
     }

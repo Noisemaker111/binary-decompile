@@ -1,0 +1,228 @@
+namespace binary_decompile
+
+// What the code shows about control flow. A function never returns when Ghidra's list of runtime
+// names or its PDB record says so, or when no path through its instructions reaches a return. The
+// decompiler has to be told, or it runs on into whatever follows the call.
+
+const OPC_BRANCH: u8 = 4
+const OPC_CBRANCH: u8 = 5
+const OPC_BRANCHIND: u8 = 6
+const OPC_CALL: u8 = 7
+const OPC_CALLIND: u8 = 8
+const OPC_CALLOTHER: u8 = 9
+const OPC_RETURN: u8 = 10
+
+/// Instructions looked at in one function before it is taken to return.
+const WALK_LIMIT: u64 = 20000
+/// Call chain followed before a callee is taken to return.
+const DEPTH_LIMIT: u32 = 200
+
+pub struct Flows {
+    /// Runtime names that never return, without leading underscores.
+    names: Set<str>
+    /// Function address -> never returns.
+    seen: Map<u64, bool>
+    active: Set<u64>
+}
+
+priv fn unprefixed(name: str) -> str {
+    let b: [u8] = name
+    let at: u64 = 0
+    while at < b.len() && b[at] == '_' {
+        at += 1
+    }
+    name[at..name.len()].clone()
+}
+
+/// `?name@space@@...` as `space::name`; any other name as it is.
+priv fn listed_name(line: str) -> str {
+    if !line.starts_with("?") { return unprefixed(line) }
+    let end: u64 = line.find("@@") catch { _ => line.len() }
+    let parts: Vec<str> = line[1..end].clone().split("@")
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("::") }
+        out.push(parts[parts.len() - 1 - i])
+    }
+    unprefixed(out)
+}
+
+/// Reads Ghidra's `*FunctionsThatDoNotReturn` files.
+pub fn Flows.new(lists: [str]) -> Flows {
+    let names: Set<str> = Set.new()
+    for text in lists {
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.len() > 0 && !t.starts_with("#") {
+                let _ = names.insert(listed_name(t))
+            }
+        }
+    }
+    // `std::terminate` is listed only under its mangled ELF name.
+    let _ = names.insert("std::terminate")
+    Flows { names, seen: Map.new(), active: Set.new() }
+}
+
+pub fn Flows.listed(f: Flows, name: str) -> bool {
+    f.names.contains(unprefixed(name))
+}
+
+/// Where one instruction can go.
+struct Step {
+    /// A return, or a jump whose destination is not in the code.
+    out: bool
+    /// Falls through to the next instruction.
+    falls: bool
+    /// Jump, branch and call destinations; 0 when there is none.
+    jump: u64
+    call: u64
+    /// Name of the import called or jumped to.
+    import: str
+    tail: bool
+}
+
+priv fn step(mut s: Session, p: Program, bin: [u8], at: u64) -> Step fails { Fail } {
+    let st: Step = Step { out: false, falls: true, jump: 0, call: 0, import: "", tail: false }
+    let bytes: Vec<u8> = []
+    if p.image.copy_at(bin, at, 16, mut bytes) == 0 {
+        st.out = true
+        return st
+    }
+    s.sleigh.decode(mut s.insn, at, bytes)?
+    s.sleigh.pcode(mut s.insn, mut s.pcode)?
+    let ram: u32 = s.sleigh.sla.default_space
+    let next: u64 = at + s.insn.length.to_u64()
+    // A `rep` prefix is a loop inside the instruction: it leaves to the next one and branches back
+    // to itself.
+    let repeats: bool = false
+    for op in s.pcode.ops {
+        if op.in_count == 0 { continue }
+        let v: VData = s.pcode.vars[op.in_start.to_u64()]
+        if op.opc == OPC_CALLOTHER {
+            let name: str = if v.offset < s.sleigh.userops.len() { s.sleigh.userops[v.offset].clone() } else { "" }
+            // `int3`, `int 0x29` and `ud2` trap.
+            if name == "swi" || name == "invalidInstructionException" {
+                st.falls = false
+                return st
+            }
+        } else if op.opc == OPC_RETURN {
+            st.out = true
+            st.falls = false
+        } else if op.opc == OPC_BRANCH || op.opc == OPC_CBRANCH {
+            // A constant destination is a step inside this instruction's own p-code.
+            if v.space == ram {
+                if op.opc == OPC_CBRANCH && v.offset == next {
+                    repeats = true
+                } else if !(repeats && v.offset == at) {
+                    st.jump = v.offset
+                    if op.opc == OPC_BRANCH { st.falls = false }
+                }
+            }
+        } else if op.opc == OPC_CALL {
+            st.call = v.offset
+        } else if op.opc == OPC_CALLIND || op.opc == OPC_BRANCHIND {
+            let slot: Option<str> = if v.space == ram { p.image.imports.lookup(v.offset) } else { .None }
+            if slot is .Some(name) { st.import = name.clone() }
+            if op.opc == OPC_BRANCHIND {
+                st.falls = false
+                st.tail = true
+                if st.import.len() == 0 { st.out = true }
+            }
+        }
+    }
+    st
+}
+
+/// Whether the function starting at `target` never returns; false when nothing starts there.
+priv fn target_never_returns(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], target: u64, depth: u32) -> bool needs { Cxx } fails { Fail } {
+    let found: Option<Func> = p.func_containing(pdb, target)?
+    let .Some(f) = found else { return false }
+    if f.addr != target { return false }
+    s.never_returns(mut p, bin, pdb, f, depth + 1)?
+}
+
+/// Whether some path from `f`'s entry reaches a return. Paths that need no callee answered are
+/// walked first, so most functions are settled without looking at any other.
+priv fn can_return(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], f: Func, depth: u32) -> bool needs { Cxx } fails { Fail } {
+    let end: u64 = f.addr + f.size
+    let work: Vec<u64> = [f.addr]
+    let calls: Vec<(u64, u64)> = []
+    let walked: Set<u64> = Set.new()
+    loop {
+        if work.is_empty() {
+            let call: (u64, u64) = calls.pop() catch { _ => return false }
+            if !target_never_returns(mut s, mut p, bin, pdb, call.0, depth)? { work.push(call.1) }
+            continue
+        }
+        let at: u64 = work.pop() catch { _ => return false }
+        if !walked.insert(at) { continue }
+        if walked.len() > WALK_LIMIT { return true }
+        let st: Step = step(mut s, p, bin, at) catch {
+            // Undecodable bytes settle nothing, so the function is not called non-returning.
+            Fail { .. } => return true
+        }
+        if st.out { return true }
+        let next: u64 = at + s.insn.length.to_u64()
+        if st.import.len() > 0 {
+            if st.tail {
+                if !s.flows.listed(st.import) { return true }
+                continue
+            }
+            if s.flows.listed(st.import) { continue }
+        }
+        if st.jump != 0 {
+            let outside: bool = f.size > 0 && (st.jump < f.addr || st.jump >= end)
+            let entry: Option<Func> = if outside { p.func_containing(pdb, st.jump)? } else { .None }
+            if entry is .Some(g) && g.addr == st.jump {
+                if !s.never_returns(mut p, bin, pdb, g, depth + 1)? { return true }
+            } else {
+                work.push(st.jump)
+            }
+        }
+        if !st.falls { continue }
+        // A compiler ends a function on a call only when the call does not come back.
+        let calling: bool = st.call != 0 || st.import.len() > 0
+        if calling && f.size > 0 && at < end && next >= end { continue }
+        if st.call != 0 && st.call != next {
+            calls.push((st.call, next))
+        } else {
+            work.push(next)
+        }
+    }
+    false
+}
+
+pub fn Session.never_returns(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], f: Func, depth: u32) -> bool needs { Cxx } fails { Fail } {
+    if f.noreturn || s.flows.listed(f.name) { return true }
+    if s.flows.seen.lookup(f.addr) is .Some(v) { return v }
+    // A cycle or a very deep chain is taken to return and is not remembered.
+    if depth > DEPTH_LIMIT || !s.flows.active.insert(f.addr) { return false }
+    let never: bool = !can_return(mut s, mut p, bin, pdb, f, depth)?
+    let _ = s.flows.active.remove(f.addr)
+    s.flows.seen.insert(f.addr, never)
+    never
+}
+
+/// Ghidra's call-return override: a jump that leaves the function for another one, or for an
+/// import, is a tail call. Without it the other function's body is decompiled into this one.
+pub fn tail_call(mut s: Session, mut p: Program, pdb: [u8], at: u64) -> bool needs { Cxx } fails { Fail } {
+    let ram: u32 = s.sleigh.sla.default_space
+    for i in 0..s.pcode.ops.len() {
+        let opc: u8 = s.pcode.ops[i].opc
+        if opc != OPC_BRANCH && opc != OPC_BRANCHIND { continue }
+        let v: VData = s.pcode.vars[s.pcode.ops[i].in_start.to_u64()]
+        if v.space != ram { continue }
+        if opc == OPC_BRANCHIND {
+            if !p.image.imports.contains(v.offset) { continue }
+        } else {
+            if v.offset == at || (v.offset >= s.entry && v.offset < s.end) { continue }
+            let found: Option<Func> = p.func_containing(pdb, v.offset)?
+            let .Some(f) = found else { continue }
+            // A split-off cold block is part of the function that jumps to it.
+            if f.addr != v.offset || f.name.contains(".cold") { continue }
+        }
+        s.pcode.ops[i].opc = if opc == OPC_BRANCH { OPC_CALL } else { OPC_CALLIND }
+        return true
+    }
+    false
+}

@@ -26,11 +26,11 @@ $ binary-decompile decompile Game.exe --pdb Game.pdb > code.c
 | --- | --- |
 | `symbols <bin\|pdb> [--pdb FILE] [--filter TEXT] [--limit N]` | RVA, size, kind, demangled name and the decorated name when it differs; no filter lists every symbol; the filter ignores case |
 | `struct <pdb> [TypeName]` | size and every member's byte offset, base classes included; enum values; no name prints every definition |
-| `decompile <bin> [--pdb FILE] [name\|0xRVA]...` | C from Ghidra's decompiler, every function when none is named; `--type-depth N` (default 2) sets how far structs are expanded |
+| `decompile <bin> [--pdb FILE] [name\|0xRVA]...` | C from Ghidra's decompiler, every function when none is named; more than 16 names use every core; `--type-depth N` (default 2) sets how far structs are expanded |
 | `disasm <bin> [--pdb FILE] <name\|0xRVA> [--count N]` | instructions with call, global and string names |
 | `batch <bin> [--pdb FILE]` | one command per stdin line, one JSON reply per line |
 | `pcode` | p-code of `hexaddr hexbytes` stdin lines (what the SLEIGH check compares) |
-| `setup` | fetches Ghidra's decompiler and x86-64 specs |
+| `setup` | fetches Ghidra's decompiler, x86-64 specs and non-returning function lists |
 
 `--json` gives JSON from the single commands, not the whole-file dumps.
 
@@ -40,6 +40,16 @@ a comment where its code would be, the rest still print, and the exit status is 
 
 A PE binary needs `--pdb` for function names beyond its exports. A PDB that was not produced with
 that binary is refused. ELF names come from the symbol table and PLT.
+
+Without a whole-program analysis pass, the tool reads what the decompiler needs from the code as it
+goes:
+
+- Functions that never return: Ghidra's name lists, the PDB's flag, and any function none of whose
+  paths reaches a return (trap instructions and calls to other such functions included).
+- Tail calls: a jump into another function, or through an import slot, is a call and a return.
+- Imported C library functions in an ELF get their C signatures (`libc_protos.blood`, generated
+  from the system headers by `tools/libc_protos.py`).
+- Function bounds of stripped ELF code come from its unwind records (`.eh_frame`).
 
 Nothing is guessed: an unknown name, an ambiguous one, a data symbol given to `decompile`, or
 anything the decompiler asks for that cannot be answered ends in an error that says so. Read the
@@ -78,7 +88,7 @@ blood build --release -o "$env:USERPROFILE\.local\bin\binary-decompile.exe"
 binary-decompile setup
 ```
 
-`setup` downloads the official Ghidra 12.2 release (570 MB), checks its SHA-256 and keeps the five
+`setup` downloads the official Ghidra 12.2 release (570 MB), checks its SHA-256 and keeps the seven
 files needed in `~/.cache/binary-decompile/ghidra-12.2`. `BINARY_DECOMPILE_GHIDRA` points the tool
 at another folder holding them.
 

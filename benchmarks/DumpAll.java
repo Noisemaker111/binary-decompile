@@ -23,9 +23,11 @@ public class DumpAll extends GhidraScript {
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
-        // Ghidra loads a position-independent ELF at 0x100000; other ELFs keep their own addresses.
+        // PE addresses are RVAs on the image base. Ghidra loads a position-independent ELF at
+        // 0x100000; other ELFs keep their own addresses.
         long image = currentProgram.getImageBase().getOffset();
-        long base = image == 0x100000L ? image : 0;
+        boolean pe = currentProgram.getExecutableFormat().startsWith("Portable");
+        long base = pe || image == 0x100000L ? image : 0;
         List<Function> functions = new ArrayList<>();
         List<String> lines = Files.readAllLines(Path.of(args[0]));
         for (String line : lines) {

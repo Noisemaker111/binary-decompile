@@ -27,7 +27,10 @@ pub struct Kit {
 }
 
 pub fn Kit.files() -> Vec<str> {
-    [decompiler_exe(), "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec", "x86-64-gcc.cspec"]
+    [
+        decompiler_exe(), "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec", "x86-64-gcc.cspec",
+        "ElfFunctionsThatDoNotReturn", "PEFunctionsThatDoNotReturn",
+    ]
 }
 
 pub fn Kit.locate() -> Kit needs { std.sys.Env, std.sys.Fs } fails { Fail, std.sys.IoError } {
@@ -55,9 +58,14 @@ pub fn Kit.sleigh(k: Kit) -> Sleigh needs { std.sys.Fs } fails { Fail, std.sys.I
 }
 
 pub fn Session.open(k: Kit, type_depth: u32) -> Session needs { std.sys.Fs } fails { Fail, std.sys.IoError, std.compress.deflate.Error, std.Malformed } {
+    let lists: Vec<str> = [
+        std.sys.Fs.read_text("${k.dir}/ElfFunctionsThatDoNotReturn")?,
+        std.sys.Fs.read_text("${k.dir}/PEFunctionsThatDoNotReturn")?,
+    ]
     let sleigh: Sleigh = k.sleigh()?
     let abi: Abi = Abi.new(sleigh)?
-    Session { sleigh, insn: Insn.new(), pcode: Pcode.new(), abi, types: TypeState.new(type_depth) }
+    let libc: Libc = Libc.new(sleigh)?
+    Session { sleigh, insn: Insn.new(), pcode: Pcode.new(), abi, types: TypeState.new(type_depth), flows: Flows.new(lists), libc }
 }
 
 priv fn space_xml(mut out: str, tag: str, sp: view Space) {
@@ -287,6 +295,9 @@ pub fn Native.decompile(mut n: Native, mut s: Session, mut p: Program, bin: [u8]
     e.open(ELEM_ADDR)
     e.space(AT_SPACE, s.sleigh.sla.default_space)
     e.uint(AT_OFFSET, addr)
+    s.entry = addr
+    s.end = addr
+    if p.func_containing(pdb, addr)? is .Some(f) { s.end = f.addr + f.size }
     e.close(ELEM_ADDR)
     let params: Vec<Vec<u8>> = []
     params.push(std.bytes.Bytes.into_vec(e.b.clone()))

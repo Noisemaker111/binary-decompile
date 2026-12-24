@@ -11,6 +11,9 @@ usage:
   binary-decompile setup                         (fetch the Ghidra decompiler and x86-64 specs)
 """
 
+/// Named functions above which `decompile` uses every core.
+const PARALLEL_FROM: u64 = 16
+
 pub struct Opts {
     command: str
     args: Vec<str>
@@ -192,7 +195,19 @@ priv fn decompile_all(o: Opts, mut n: Native, mut s: Session, mut p: Program, bi
 priv fn decompile(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
     if o.args.len() == 1 {
         if o.json { fail Fail { what: "--json needs a symbol or RVA; the whole-binary dump is C text" } }
-        dump_code(bin, pdb, o.depth)?
+        dump_code(bin, pdb, o.depth, [])?
+        return
+    }
+    // A long list of names is shared among every core, like the whole-binary dump.
+    if o.args.len() > PARALLEL_FROM && !o.json {
+        let addrs: Vec<u64> = []
+        {
+            let p: Program = Program.load(bin, pdb)?
+            for i in 1..o.args.len() {
+                addrs.push(locate_function(mut p, pdb, o.args[i])?.addr)
+            }
+        }
+        dump_code(bin, pdb, o.depth, move addrs)?
         return
     }
     let kit: Kit = Kit.locate()?

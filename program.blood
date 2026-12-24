@@ -12,6 +12,7 @@ pub struct Func {
     /// Parameter names the PDB records.
     params: Vec<str>
     thunk: bool
+    noreturn: bool = false
 }
 
 pub struct DataRef {
@@ -135,7 +136,7 @@ priv fn sym_floor(syms: [NamedSym], addr: u64) -> Option<u64> {
     if lo == 0 { .None } else { .Some(lo - 1) }
 }
 
-/// The `.pdata` range containing `addr`.
+/// The unwind-record range containing `addr`.
 pub fn frame_of(img: Image, addr: u64) -> Option<Range> {
     let lo: u64 = 0
     let hi: u64 = img.frames.len()
@@ -192,7 +193,7 @@ priv fn pdb_func(mut d: Debug, img: Image, pdb: [u8], rva: u64) -> Option<Func> 
     if rva != pr.rva && rva >= pr.rva + pr.size { return .None }
     let params: Vec<str> = if pr.thunk { [] } else { param_names(d.loaded[slot].syms, pr.at)? }
     let ti: u32 = proc_type(mut d, pdb, pr.ti, pr.is_id)?
-    .Some(Func { addr: img.base + pr.rva, size: pr.size, name: pr.name.clone(), ti, params, thunk: pr.thunk })
+    .Some(Func { addr: img.base + pr.rva, size: pr.size, name: pr.name.clone(), ti, params, thunk: pr.thunk, noreturn: pr.noreturn })
 }
 
 priv fn public_func(d: Debug, img: Image, rva: u64) -> Option<Func> needs { Cxx } fails { Fail } {

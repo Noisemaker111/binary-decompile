@@ -119,12 +119,22 @@ test "an ELF binary with symbols and no types" {
         build_elf(dir)?
         let bin: Vec<u8> = std.sys.Fs.read("$dir/fixture.elf")?
         let none: Vec<u8> = []
-        let code: Vec<str> = decompile_each(bin, none, ["Actor::Heal", "_ZN4Pawn4FireEi", "Stretch"])?
+        let code: Vec<str> = decompile_each(bin, none, ["Actor::Heal", "_ZN4Pawn4FireEi", "Stretch", "_Z7Checkedi"])?
         expect(code[0], "Actor::Heal(longlong param_1,int param_2)")
         expect(code[0], "100")
         expect(code[1], "\"fired\"")
         expect(code[1], "g_total")
         expect(code[2], "float10")
+        expect(code[3], "WARNING: Subroutine does not return")
+
+        // The C library's signatures, as generated, placed by the calling convention.
+        let kit: Kit = Kit.locate()?
+        let libc: Libc = Libc.new(kit.sleigh()?)?
+        assert libc.proto("memcpy").is_some() && libc.proto("printf").is_some()
+        let .Some(copy) = libc.proto("memcpy") else { return }
+        assert copy.params.len() == 3 && copy.params[0].name == "dest" && copy.ret == "*v"
+        let .Some(print) = libc.proto("printf") else { return }
+        assert print.variadic
         }
     }
 }

@@ -1,0 +1,140 @@
+namespace binary_decompile
+
+// Function ranges of an ELF file from its unwind records (`.eh_frame`), which stripped binaries
+// keep. A record that starts inside an already built stack frame is a split-off part of another
+// function (a cold block), not a function of its own.
+
+struct Unwind {
+    d: [u8]
+    at: u64
+}
+
+priv fn eh_byte(mut s: Unwind) -> u8 fails { Fail } {
+    if s.at >= s.d.len() { fail Fail { what: "ELF unwind records are truncated" } }
+    s.at += 1
+    s.d[s.at - 1]
+}
+
+priv fn eh_fixed(mut s: Unwind, width: u64) -> u64 fails { Fail } {
+    let v: u64 = 0
+    for i in 0..width {
+        v |= eh_byte(mut s)?.to_u64() << (i * 8).to_u32()
+    }
+    v
+}
+
+/// LEB128; `signed` extends the sign.
+@overflow(wrap)
+priv fn eh_leb(mut s: Unwind, signed: bool) -> u64 fails { Fail } {
+    let v: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b: u8 = eh_byte(mut s)?
+        if shift < 64 { v |= (b & 0x7f).to_u64() << shift }
+        shift += 7
+        if b < 0x80 {
+            if signed && shift < 64 && (b & 0x40) != 0 { v |= std.u64.MAX << shift }
+            break
+        }
+    }
+    v
+}
+
+priv fn eh_widen(v: u64, bits: u32) -> u64 {
+    if (v >> (bits - 1)) != 0 { v | (std.u64.MAX << bits) } else { v }
+}
+
+/// A `DW_EH_PE_*` encoded value; `pc` is the address of the value's first byte.
+priv fn eh_value(mut s: Unwind, encoding: u8, pc: u64) -> u64 fails { Fail } {
+    let format: u8 = encoding & 0x0f
+    let v: u64 = if format == 0 || format == 4 || format == 0x0c {
+        eh_fixed(mut s, 8)?
+    } else if format == 2 {
+        eh_fixed(mut s, 2)?
+    } else if format == 0x0a {
+        eh_widen(eh_fixed(mut s, 2)?, 16)
+    } else if format == 3 {
+        eh_fixed(mut s, 4)?
+    } else if format == 0x0b {
+        eh_widen(eh_fixed(mut s, 4)?, 32)
+    } else if format == 1 || format == 9 {
+        eh_leb(mut s, format == 9)?
+    } else {
+        fail Fail { what: "ELF unwind records use pointer encoding 0x${hex(encoding.to_u64())}" }
+    }
+    if (encoding & 0x70) == 0x10 { wrapping_add(pc, v) } else { v }
+}
+
+struct Cie {
+    encoding: u8
+    augmented: bool
+}
+
+priv fn eh_cie(d: [u8], at: u64) -> Cie fails { Fail } {
+    let s: Unwind = Unwind { d, at: at + 8 }
+    let version: u8 = eh_byte(mut s)?
+    let augmentation: Vec<u8> = []
+    loop {
+        let c: u8 = eh_byte(mut s)?
+        if c == 0 { break }
+        augmentation.push(c)
+    }
+    let _ = eh_leb(mut s, false)?
+    let _ = eh_leb(mut s, true)?
+    if version == 1 { let _ = eh_byte(mut s)? } else { let _ = eh_leb(mut s, false)? }
+    let out: Cie = Cie { encoding: 0, augmented: false }
+    for c in augmentation {
+        if c == 'z' {
+            out.augmented = true
+            let _ = eh_leb(mut s, false)?
+        } else if c == 'R' {
+            out.encoding = eh_byte(mut s)?
+        } else if c == 'P' {
+            let e: u8 = eh_byte(mut s)?
+            let _ = eh_value(mut s, e & 0x0f, 0)?
+        } else if c == 'L' {
+            let _ = eh_byte(mut s)?
+        }
+    }
+    out
+}
+
+/// Whether the record's instructions change the frame before the first one executes.
+priv fn starts_framed(mut s: Unwind, end: u64) -> bool fails { Fail } {
+    while s.at < end {
+        let op: u8 = eh_byte(mut s)?
+        // Advancing the location ends the entry state.
+        if (op >= 0x40 && op < 0x80) || (op >= 1 && op <= 4) { return false }
+        // def_cfa, def_cfa_register, def_cfa_offset, def_cfa_expression, their signed forms, and
+        // saved registers.
+        if op >= 0x80 || (op >= 0x0c && op <= 0x0f) || op == 0x05 || (op >= 0x10 && op <= 0x13) { return true }
+    }
+    false
+}
+
+/// Appends the function ranges of the `.eh_frame` section `d`, loaded at `addr`.
+pub fn eh_frames(d: [u8], addr: u64, mut out: Vec<Range>) fails { Fail } {
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let len: u64 = read_u32(d, at)?.to_u64()
+        if len == 0 { break }
+        if len == 0xffff_ffff { fail Fail { what: "64-bit ELF unwind records are not supported" } }
+        let end: u64 = at + 4 + len
+        if end > d.len() { fail Fail { what: "ELF unwind records are truncated" } }
+        let back: u64 = read_u32(d, at + 4)?.to_u64()
+        if back != 0 {
+            if back > at + 4 { fail Fail { what: "ELF unwind record names a missing header" } }
+            let cie: Cie = eh_cie(d, at + 4 - back)?
+            let s: Unwind = Unwind { d, at: at + 8 }
+            let begin: u64 = eh_value(mut s, cie.encoding, addr + at + 8)?
+            let size: u64 = eh_value(mut s, cie.encoding & 0x0f, 0)?
+            if cie.augmented {
+                let skip: u64 = eh_leb(mut s, false)?
+                s.at += skip
+            }
+            if size > 0 && !starts_framed(mut s, end)? { out.push(Range { addr: begin, size }) }
+        }
+        at = end
+    }
+    out.sort_by { a, b => a.addr.cmp(b.addr) }
+}

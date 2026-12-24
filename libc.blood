@@ -1,0 +1,95 @@
+namespace binary_decompile
+
+// Prototypes of C library functions an ELF binary imports, placed by the System V x86-64 calling
+// convention. The signatures are `libc_protos.blood`, generated from the system headers.
+
+pub struct LibParam {
+    name: str
+    code: str
+    stack: bool
+    /// Register offset, or offset from the stack pointer at entry.
+    offset: u64
+    size: u64
+}
+
+pub struct LibProto {
+    params: Vec<LibParam>
+    /// Type code of the result, `v` for none.
+    ret: str
+    ret_offset: u64
+    variadic: bool
+}
+
+pub struct Libc {
+    /// Name -> its line of `LIBC_PROTOS`.
+    lines: Map<str, str>
+    ints: Vec<u64>
+    floats: Vec<u64>
+    rax: u64
+}
+
+pub fn Libc.new(s: Sleigh) -> Libc fails { Fail } {
+    let lines: Map<str, str> = Map.new()
+    for line in LIBC_PROTOS.lines() {
+        if line.len() == 0 { continue }
+        let at: u64 = line.find(" ") catch { _ => line.len() }
+        lines.insert(line[0..at].clone(), line.clone())
+    }
+    let ints: Vec<u64> = []
+    for name in ["RDI", "RSI", "RDX", "RCX", "R8", "R9"] {
+        ints.push(s.register(name)?.offset)
+    }
+    let floats: Vec<u64> = []
+    for name in ["XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"] {
+        floats.push(s.register(name)?.offset)
+    }
+    Libc { lines, ints, floats, rax: s.register("RAX")?.offset }
+}
+
+/// Bytes of a value with this type code.
+pub fn code_size(code: str) -> u64 {
+    if code == "c" || code == "C" || code == "b" {
+        1
+    } else if code == "s" || code == "S" {
+        2
+    } else if code == "i" || code == "u" || code == "f" {
+        4
+    } else {
+        8
+    }
+}
+
+/// The prototype of the C library function `name`, when the headers declare it.
+pub fn Libc.proto(c: Libc, name: str) -> Option<LibProto> {
+    let .Some(line) = c.lines.lookup(name) else { return .None }
+    let words: Vec<str> = line.split(" ")
+    let out: LibProto = LibProto { params: [], ret: words[1].clone(), ret_offset: c.rax, variadic: false }
+    if out.ret == "f" || out.ret == "d" { out.ret_offset = c.floats[0] }
+    let next_int: u64 = 0
+    let next_float: u64 = 0
+    let next_slot: u64 = 0
+    for i in 2..words.len() {
+        if words[i] == "..." {
+            out.variadic = true
+            continue
+        }
+        let parts: Vec<str> = words[i].split(":")
+        let code: str = parts[1].clone()
+        let float: bool = code == "f" || code == "d"
+        let p: LibParam = LibParam { name: parts[0].clone(), code: code.clone(), stack: false, offset: 0, size: code_size(code) }
+        if float && next_float < c.floats.len() {
+            p.offset = c.floats[next_float]
+            next_float += 1
+        } else if !float && next_int < c.ints.len() {
+            p.offset = c.ints[next_int]
+            next_int += 1
+        } else {
+            // Above the return address, one 8-byte slot each.
+            p.stack = true
+            p.offset = 8 + next_slot * 8
+            next_slot += 1
+        }
+        out.params.push(move p)
+    }
+    .Some(move out)
+}

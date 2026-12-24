@@ -15,21 +15,31 @@ priv fn run_tool(move argv: Vec<str>) needs { std.sys.Process } fails { Fail, st
 }
 
 priv fn build_pe(dir: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let cc: str = if is_windows() { "clang" } else { "clang-18" }
+    let ld: str = if is_windows() { "lld-link" } else { "lld-link-18" }
     run_tool([
-        "clang-18", "--target=x86_64-pc-windows-msvc", "-O1", "-g", "-gcodeview", "-fno-exceptions", "-fno-rtti",
+        cc, "--target=x86_64-pc-windows-msvc", "-O1", "-g", "-gcodeview", "-fno-exceptions", "-fno-rtti",
         "-c", "tests/fixture.cpp", "-o", "$dir/fixture.obj",
     ])?
     run_tool([
-        "lld-link-18", "/nologo", "/debug", "/nodefaultlib", "/entry:start", "/subsystem:console",
+        ld, "/nologo", "/debug", "/nodefaultlib", "/entry:start", "/subsystem:console",
         "/out:$dir/fixture.exe", "/pdb:$dir/fixture.pdb", "$dir/fixture.obj",
     ])?
 }
 
 priv fn build_elf(dir: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
-    run_tool([
-        "g++", "-O1", "-nostdlib", "-static", "-fno-pie", "-no-pie", "-fno-exceptions", "-fno-rtti",
-        "-fno-stack-protector", "-e", "start", "tests/fixture.cpp", "-o", "$dir/fixture.elf",
-    ])?
+    if is_windows() {
+        run_tool([
+            "clang++", "--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld", "-O1", "-nostdlib", "-static", "-fno-pie",
+            "-no-pie", "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-e", "start",
+            "tests/fixture.cpp", "-o", "$dir/fixture.elf",
+        ])?
+    } else {
+        run_tool([
+            "g++", "-O1", "-nostdlib", "-static", "-fno-pie", "-no-pie", "-fno-exceptions", "-fno-rtti",
+            "-fno-stack-protector", "-e", "start", "tests/fixture.cpp", "-o", "$dir/fixture.elf",
+        ])?
+    }
 }
 
 /// The C of each function, from one decompiler process.

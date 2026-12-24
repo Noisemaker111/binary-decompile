@@ -6,5 +6,6 @@ Package {
     ffi: Ffi {
         symbols: ["bd_itanium_demangle"]
         linux: Link { c_sources: ["demangle.c"], libs: ["stdc++"] }
+        windows: Link { c_sources: ["demangle.c"] }
     }
 }

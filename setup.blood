@@ -18,9 +18,28 @@ priv fn tool(move argv: Vec<str>) -> str needs { std.sys.Process } fails { Fail,
     out.stdout.clone()
 }
 
-pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
-    let .Some(home) = std.sys.Env.var("HOME") else {
-        fail Fail { what: "HOME is not set" }
+priv fn hex_digest(bytes: [u8; 32]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0u64..32u64 {
+        let b: u8 = bytes[i]
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 0xf).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha256_file(path: str) -> str needs { std.os.Libc } fails { Fail } {
+    let m: std.ReadMap = std.os.mmap_ro(path) catch {
+        e => fail Fail { what: "cannot read $path for SHA-256: ${e}" }
+    }
+    defer { m.close() catch { e => () } }
+    hex_digest(std.crypto.sha256(m.view_of()))
+}
+
+pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fail, std.sys.IoError } {
+    let .Some(home) = cache_home() else {
+        fail Fail { what: "HOME/USERPROFILE is not set" }
     }
     let dir: str = if std.sys.Env.var("BINARY_DECOMPILE_GHIDRA") is .Some(d) { d.clone() } else { "$home/.cache/binary-decompile/ghidra-12.2" }
     let downloads: str = "$home/.cache/binary-decompile/dl"
@@ -29,21 +48,40 @@ pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process }
     let zip: str = "$downloads/ghidra_12.2.zip"
     if !std.sys.Fs.exists(zip)? {
         std.sys.Stdio.eprintln("downloading Ghidra 12.2 (570 MB)...")
-        let _ = tool(["curl", "-fsSL", "--retry", "3", "-o", "$zip.part", RELEASE_URL.clone()])?
-        let _ = tool(["mv", "$zip.part", zip.clone()])?
+        let curl: str = if is_windows() { "curl.exe" } else { "curl" }
+        let _ = tool([curl, "-fsSL", "--retry", "3", "-o", "$zip.part", RELEASE_URL.clone()])?
+        std.sys.Fs.rename("$zip.part", zip.clone())?
     }
-    let sum: str = tool(["sha256sum", zip.clone()])?
-    if !sum.starts_with(RELEASE_SHA256) {
-        fail Fail { what: "$zip does not match the released SHA-256; delete it and run setup again" }
+    let sum: str = sha256_file(zip.clone())?
+    if sum != RELEASE_SHA256 {
+        fail Fail { what: "$zip does not match the released SHA-256 (got $sum); delete it and run setup again" }
     }
     let root: str = "ghidra_12.2_PUBLIC/Ghidra"
     let languages: str = "$root/Processors/x86/data/languages"
-    let _ = tool([
-        "unzip", "-o", "-q", "-j", zip.clone(),
-        "$root/Features/Decompiler/os/linux_x86_64/decompile",
-        "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
-        "-d", dir.clone(),
-    ])?
-    let _ = tool(["chmod", "755", "$dir/decompile"])?
+    if is_windows() {
+        let entries: Vec<str> = [
+            "$root/Features/Decompiler/os/win_x86_64/decompile.exe",
+            "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
+        ]
+        let list: str = std.text.join(entries, "','")
+        let ps: str = "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        ps.push(r"$z = [IO.Compression.ZipFile]::OpenRead('")
+        ps.push(zip.replace("'", "''"))
+        ps.push(r"'); try { foreach ($p in @('")
+        ps.push(list)
+        ps.push(r"')) { $e = $z.GetEntry($p); if (-not $e) { throw $p }; ")
+        ps.push(r"[IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path '")
+        ps.push(dir.replace("'", "''"))
+        ps.push(r"' ([IO.Path]::GetFileName($p))), $true) } } finally { $z.Dispose() }")
+        let _ = tool(["powershell", "-NoProfile", "-Command", ps])?
+    } else {
+        let _ = tool([
+            "unzip", "-o", "-q", "-j", zip.clone(),
+            "$root/Features/Decompiler/os/linux_x86_64/decompile",
+            "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
+            "-d", dir.clone(),
+        ])?
+        let _ = tool(["chmod", "755", "$dir/decompile"])?
+    }
     std.sys.Stdio.eprintln("Ghidra files are in $dir")
 }

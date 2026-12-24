@@ -3,21 +3,39 @@ namespace binary_decompile
 // Drives Ghidra's native `decompile` program: registers the processor once, then asks for one
 // function at a time and answers its questions from the loaded binary.
 
+pub fn is_windows() -> bool {
+    std.os.EXE_SUFFIX == ".exe"
+}
+
+pub fn decompiler_exe() -> str {
+    "decompile${std.os.EXE_SUFFIX}"
+}
+
+pub fn cache_home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return .Some(h) }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(u) {
+        if !u.is_empty() { return .Some(u) }
+    }
+    .None
+}
+
 /// The files taken from a Ghidra release (see `binary-decompile setup`).
 pub struct Kit {
     dir: str
 }
 
 pub fn Kit.files() -> Vec<str> {
-    ["decompile", "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec", "x86-64-gcc.cspec"]
+    [decompiler_exe(), "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec", "x86-64-gcc.cspec"]
 }
 
 pub fn Kit.locate() -> Kit needs { std.sys.Env, std.sys.Fs } fails { Fail, std.sys.IoError } {
     let dir: str = if std.sys.Env.var("BINARY_DECOMPILE_GHIDRA") is .Some(d) {
         d.clone()
     } else {
-        let .Some(home) = std.sys.Env.var("HOME") else {
-            fail Fail { what: "set BINARY_DECOMPILE_GHIDRA: HOME is not set" }
+        let .Some(home) = cache_home() else {
+            fail Fail { what: "set BINARY_DECOMPILE_GHIDRA: HOME/USERPROFILE is not set" }
         }
         "$home/.cache/binary-decompile/ghidra-12.2"
     }
@@ -205,7 +223,7 @@ priv fn register(mut n: Native, k: Kit, mut s: Session, mut p: Program, bin: [u8
 
 /// Starts the native decompiler for `p`.
 pub fn Native.start(k: Kit, mut s: Session, mut p: Program, bin: [u8], pdb: [u8]) -> Native needs { Cxx, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed } {
-    let child: std.sys.IoChild = std.sys.spawn_io(std.sys.command("${k.dir}/decompile"), std.sys.SpawnOptions.piped())?
+    let child: std.sys.IoChild = std.sys.spawn_io(std.sys.command("${k.dir}/${decompiler_exe()}"), std.sys.SpawnOptions.piped())?
     let n: Native = Native { child, rx: Rx.new(), arch: "" }
     try {
         register(mut n, k, mut s, mut p, bin, pdb)?

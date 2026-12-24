@@ -53,11 +53,19 @@ status is non-zero.
 
 ## Install
 
-Linux x86-64 (not yet tried on Windows). Needs Blood `v0.0.19`, clang and libstdc++ to build; `curl`, `sha256sum` and `unzip`
+Linux x86-64 and Windows x86-64. Needs Blood `v0.0.19` and clang (plus libstdc++ on Linux) to
+build; `curl`, `sha256sum` and `unzip` on Linux, or built-in `curl.exe` and PowerShell on Windows,
 for `setup`.
 
 ```sh
 blood build --release -o ~/.local/bin/binary-decompile
+binary-decompile setup
+```
+
+On Windows:
+
+```powershell
+blood build --release -o "$env:USERPROFILE\.local\bin\binary-decompile.exe"
 binary-decompile setup
 ```
 
@@ -67,7 +75,7 @@ at another folder holding them.
 
 ## Limits
 
-- x86-64 only; the tool itself builds for Linux only.
+- x86-64 only (Linux and Windows).
 - DWARF is not read, so ELF functions decompile with generic types.
 - Offsets reached through virtual bases are not computed.
 - No whole-program analysis: no cross-references, and functions without a symbol or unwind record

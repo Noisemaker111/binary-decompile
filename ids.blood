@@ -40,6 +40,9 @@ pub const ELEM_PARAM: u32 = 166
 pub const ELEM_PROTOTYPE: u32 = 169
 pub const ELEM_RETURNSYM: u32 = 172
 pub const ELEM_LOCALDB: u32 = 228
+pub const ELEM_READONLY: u32 = 151
+pub const ELEM_OPTIONSLIST: u32 = 201
+pub const ELEM_PARAM1: u32 = 202
 pub const ELEM_DOC: u32 = 229
 pub const ELEM_BITFIELD: u32 = 289
 

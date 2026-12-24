@@ -386,6 +386,16 @@ priv fn mapped_data(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], addr: 
     }
     let e: Enc = Enc.new()
     let size: u64 = 0
+    // The compiler names its pooled floating-point constants after their bits.
+    let constant: str = if d.name.starts_with("__real@") { if d.name.len() == 15 { "float" } else if d.name.len() == 23 { "double" } else { "" } } else { "" }
+    if constant.len() > 0 {
+        data_symbol_open(mut e, d.name, true, true)
+        enc_core(mut e, constant)
+        e.close(ELEM_SYMBOL)
+        doc_close(mut e, space, addr, if constant == "float" { 4 } else { 8 })
+        packed_reply(mut out, e)
+        return
+    }
     if d.ti != 0 {
         size = p.dbg[0].size_of(pdb, d.ti)?
     }

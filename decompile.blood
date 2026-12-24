@@ -183,6 +183,19 @@ priv fn register(mut n: Native, k: Kit, mut s: Session, mut p: Program, bin: [u8
         fail Fail { what: "the decompiler could not load the processor spec: ${r.error}" }
     }
     n.arch = id
+    // As in Ghidra's own window: constants in read-only memory are folded into the code.
+    let e: Enc = Enc.new()
+    e.open(ELEM_OPTIONSLIST)
+    e.open(ELEM_READONLY)
+    e.open(ELEM_PARAM1)
+    e.text(AT_CONTENT, "on")
+    e.close(ELEM_PARAM1)
+    e.close(ELEM_READONLY)
+    e.close(ELEM_OPTIONSLIST)
+    let options: Vec<Vec<u8>> = []
+    options.push(std.bytes.Bytes.into_vec(e.b.clone()))
+    let r1: Reply = command(mut n, mut s, mut p, bin, pdb, "setOptions", options)?
+    expect_true(r1, "its options")?
     let off: Vec<Vec<u8>> = []
     off.push(std.bytes.of_str(""))
     off.push(std.bytes.of_str("notree"))

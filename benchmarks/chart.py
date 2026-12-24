@@ -27,6 +27,9 @@ def took(seconds):
     if seconds >= 1:
         return f"{seconds:.1f} s"
     ms = 1000 * seconds
+    if seconds < 0.001:
+        us = 1e6 * seconds
+        return f"{us:.0f} µs" if us >= 10 else f"{us:.2f} µs" if us < 1 else f"{us:.1f} µs"
     return f"{ms:.0f} ms" if ms >= 10 else f"{ms:.1f} ms"
 
 
@@ -78,62 +81,64 @@ class Svg:
 
 
 def build():
-    t, correct, parity, hook = (load(n) for n in
-                                ("timings.json", "correctness.json", "parity.json", "runtime-hook.json"))
+    t, bulk, code, correct, parity = (load(n) for n in
+        ("timings.json", "bulk.json", "bulk-decompile.json", "correctness.json", "parity.json"))
     linux = [("bash", "bash"), ("libsqlite3.so.0.8.6", "SQLite"), ("libc.so.6", "glibc")]
     med = lambda row: row["median_s"]
+    b, pe = bulk["bulk"], t["pe"]
     s = Svg()
     s.text(56, 78, "binary-decompile", 52, TEXT, 700)
-    s.text(56, 120, "Ghidra’s C++ decompiler from the command line, no Java. Written in Blood. All timings here are Linux.", 23, SOFT)
-    s.text(56, 156, "Median wall time, shorter is better. Time axes are logarithmic.", 19, GREEN, family=MONO)
+    s.text(56, 120, "Symbols, types and Ghidra-decompiled C from the command line, no Java. Written in Blood.", 23, SOFT)
+    s.text(56, 156, "Median wall time on Linux, shorter is better. Time axes are logarithmic.", 19, GREEN, family=MONO)
     s.y = 184
 
     groups = []
-    for key, name in linux:
-        row = t[key]
-        pick = row["picks"]["p90"]
-        run = row["decompile_one_shot"]["p90"]
-        ours, java = run["binary-decompile"], run["java"]
-        groups.append((f"{name}  ·  {pick['name']}, {pick['size']} bytes", [
-            ("binary-decompile", med(ours), True, f"{ours['peak_mb']:.0f} MB peak"),
-            ("Java Ghidra headless, already analyzed", med(java), False, f"{java['peak_mb']:.0f} MB"),
-            ("Java Ghidra headless, first time (import + analysis)", med(row["java_cold"]), False, ""),
-        ]))
-    height = 96 + 3 * (34 + 90) + 52
-    s.panel(height, "Ask one question, run one command",
-            "Decompile one function in a new process (90th percentile by size, not hand-picked). 7 paired runs; first time: 3.")
-    s.bars(s.y + 96, groups, 0.01, 1000)
+    for key, other, title in (("types", "llvm-pdbutil", "Every type of a 336 MB PDB"),
+                              ("pdb_symbols", "llvm-pdbutil", "Every symbol of that PDB"),
+                              ("elf_symbols", "nm -C", "Every symbol of node, demangled")):
+        for cache in ("warm", "cold"):
+            mine, theirs = b[key][cache]["binary-decompile"], b[key][cache][other]
+            bars = [("binary-decompile", med(mine), True, f"{mine['peak_mb']:.0f} MB peak"),
+                    (other, med(theirs), False, f"{theirs['peak_mb']:.0f} MB")]
+            if key == "elf_symbols":
+                bars.append(("nm, mangled names (beats us)", med(b[key][cache]["nm"]), False, ""))
+            groups.append((f"{title}  ·  {cache} cache", bars))
+    height = 96 + len(groups) * 34 + sum(len(g[1]) for g in groups) * 30 + 52
+    s.panel(height, "Dump everything: the same items from both tools",
+            "One big log to search. Nothing either tool's list names is missing from ours; the text format differs.")
+    s.bars(s.y + 96, groups, 0.1, 100)
+    s.y += height + 20
+
+    groups = []
+    for key, name in (("bash", "bash"), ("libsqlite3.so.0.8.6", "SQLite")):
+        row = code["bulk"]["decompile"][key]
+        for cache in ("warm", "cold"):
+            r = row[cache]
+            groups.append((f"All {row['functions_asked']:,} functions of {name}  ·  {cache} cache", [
+                ("binary-decompile", med(r["binary-decompile"]), True, f"{r['binary-decompile']['peak_mb'] / 1024:.1f} GB peak"),
+                ("Java Ghidra, already analyzed", med(r["java analyzed"]), False, f"{r['java analyzed']['peak_mb'] / 1024:.1f} GB"),
+                ("Java Ghidra, import + analysis + dump", med(r["java import"]), False, ""),
+            ]))
+    height = 96 + len(groups) * (34 + 90) + 52
+    s.panel(height, "Decompile a whole program into one file",
+            "Same function list on every core. Java Ghidra analyzes the whole program, so its C is often better.")
+    s.bars(s.y + 96, groups, 1, 1000)
     s.y += height + 20
 
     groups = []
     for key, name in linux:
-        r = t[key]["resident"]
-        ours = statistics.median(x["binary_decompile_ms_per_function"] for x in r["rounds"]) / 1000
-        java = statistics.median(x["java_ms_per_function"] for x in r["rounds"]) / 1000
-        groups.append((name, [("binary-decompile batch", ours, True, ""),
-                              ("Java Ghidra, already running", java, False, "")]))
-    height = 96 + 3 * (34 + 60) + 52
-    s.panel(height, "Already running: about the same",
-            "Time per function, same 200 random functions, both warm. Java Ghidra also has whole-program analysis, so its C is often richer.")
-    s.bars(s.y + 96, groups, 0.01, 1000)
-    s.y += height + 20
-
-    pe = t["pe"]
-    dec = pe["decompile"]
-    sizes = pe["picks"]
-    groups = [
-        ("Decompile to C, one command", [
-            (f"AActor::Destroy  ({sizes['AActor::Destroy']['size']} bytes)", med(dec["AActor::Destroy"]["one_shot"]), True, ""),
-            (f"AActor::Tick  ({sizes['AActor::Tick']['size']} bytes)", med(dec["AActor::Tick"]["one_shot"]), True, ""),
-            (f"PhysWalking  ({sizes['UCharacterMovementComponent::PhysWalking']['size']:,} bytes)",
-             med(dec["UCharacterMovementComponent::PhysWalking"]["one_shot"]), True, "1,607 lines of C"),
-        ]),
-        ("Struct layout with every offset", [
+        run = t[key]["decompile_one_shot"]["p90"]
+        groups.append((f"C of one function of {name}", [
+            ("binary-decompile", med(run["binary-decompile"]), True, ""),
+            ("Java Ghidra, already analyzed", med(run["java"]), False, ""),
+        ]))
+    groups += [
+        ("Layout of one class in the 336 MB PDB", [
             ("binary-decompile struct AActor", med(pe["struct"]["AActor"]), True, ""),
-            ("llvm-pdbutil dump -types (dumps every type)", med(pe["struct_llvm_pdbutil_dump_types"]), False, ""),
+            ("llvm-pdbutil, which can only dump all", med(pe["struct_llvm_pdbutil_dump_types"]), False, ""),
         ]),
-        ("Find a symbol", [
-            ("binary-decompile symbols", med(pe["symbols"]["binary-decompile"]), True, ""),
+        ("Find a symbol in it", [
+            ("binary-decompile symbols --filter", med(pe["symbols"]["binary-decompile"]), True, ""),
             ("llvm-pdbutil dump -publics | grep", med(pe["symbols"]["llvm-pdbutil"]), False, ""),
         ]),
         ("Disassemble one function (objdump wins)", [
@@ -141,10 +146,24 @@ def build():
             ("GNU objdump, no PDB names", med(pe["disasm"]["objdump"]), False, ""),
         ]),
     ]
-    height = 96 + 4 * 34 + 9 * 30 + 52
-    s.panel(height, "A large Windows game binary: 82 MB exe + 336 MB PDB",
-            f"{pe['functions']:,} functions. Java Ghidra was not timed on this one, so it has no bar.")
+    height = 96 + len(groups) * (34 + 60) + 52
+    s.panel(height, "Ask one question (not the same work on both sides)",
+            "What one answer costs, in a new process. This is a workflow difference, not an engine speedup.")
     s.bars(s.y + 96, groups, 0.01, 100)
+    s.y += height + 20
+
+    hook = load("runtime-hook.json")
+    cases = [("delivered", "end_to_end_us", 1e-6, "Event with two arguments, hook to reader"),
+             ("delivered", "target_ns", 1e-9, "Time taken from the hooked thread, event sent"),
+             ("filtered", "target_ns", 1e-9, "Time taken from the hooked thread, call filtered out")]
+    groups = [(title, [(label, hook[case][key][metric]["median"] * unit, key == "RuntimeHook", "")
+                       for key, label in (("RuntimeHook", "runtime-hook"), ("FridaTuned", "Frida, tuned (native filter, batched)"),
+                                          ("Frida", "Frida, usual JavaScript hook"))])
+              for case, metric, unit, title in cases]
+    height = 96 + 3 * (34 + 90) + 52
+    s.panel(height, "Companion tool: runtime-hook (live function hooks) against Frida 17.32.3",
+            "Same work per call, no call or event lost, 9 alternating rounds on its own test program. Not yet tried on a real game.")
+    s.bars(s.y + 96, groups, 1e-7, 1e-4)
     s.y += height + 20
 
     elf = [r for r in correct if not r["binary"].endswith(".exe")]
@@ -158,34 +177,17 @@ def build():
         (f"{parity['layouts']['members']:,}", "struct member offsets equal", "to llvm-pdbutil’s, 0 differ"),
     ]
     s.panel(214, "Does it work", "Returned C is not proof the C is right; read the decompiler’s warnings as you would in Ghidra.")
-    for i, (big, a, b) in enumerate(tiles):
+    for i, (big, a, b_) in enumerate(tiles):
         x = 60 + i * 375
         s.text(x, s.y + 134, big, 40, TEXT, 700)
         s.text(x, s.y + 166, a, 18, MUTED)
-        s.text(x, s.y + 190, b, 18, MUTED)
-    s.y += 234
-
-    ns, ms = hook["ns_per_call"], hook["ms"]
-    us = lambda k: f"{ns[k]['median'] / 1000:.2f} µs"
-    tiles = [
-        (us("entry event"), "added per hooked call", "(event on entry)"),
-        (us("entry and return"), "entry and return value", "per call"),
-        (us("one memory read"), "when the hook also reads", "one value from memory"),
-        (f"{ms['attach to a running process']['median']:.0f} ms", "attach to a running process;", f"hook in {ms['install a hook']['median']:.0f} ms, out in {ms['remove it']['median']:.0f} ms"),
-    ]
-    s.panel(214, "Companion tool: runtime-hook (live function hooks)",
-            "Against its own small test program on Linux, 9 rounds. Not yet tried on a real game.")
-    for i, (big, a, b) in enumerate(tiles):
-        x = 60 + i * 375
-        s.text(x, s.y + 134, big, 40, TEXT, 700)
-        s.text(x, s.y + 166, a, 18, MUTED)
-        s.text(x, s.y + 190, b, 18, MUTED)
+        s.text(x, s.y + 190, b_, 18, MUTED)
     s.y += 234
 
     m = t["machine"]
     notes = [
-        "Xeon E3-1270 v6 (4 cores / 8 threads), 62 GB, Linux 6.8. A shared, busy server: load average 3–15 while timing, about 13 for runtime-hook.",
-        "Ghidra 12.2, OpenJDK 25, GNU objdump 2.42, llvm-pdbutil 18.1.3. radare2 and rizin not installed, so not compared. OS file cache warm.",
+        "Xeon E3-1270 v6 (4 cores / 8 threads), 62 GB, Linux 6.8. A shared, busy server: load average 12–26 while timing; the tools alternate.",
+        "Ghidra 12.2, OpenJDK 25, GNU binutils 2.42, llvm-pdbutil 18.1.3. Cold runs read private copies checked to be out of the OS cache.",
         "Windows builds are not part of these numbers. Not supported: DWARF types (Linux binaries get generic types). x86-64 only.",
         "Scripts and raw samples: github.com/Noisemaker111/binary-decompile/tree/main/benchmarks",
     ]

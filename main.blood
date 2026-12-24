@@ -101,7 +101,12 @@ priv fn symbols(o: Opts, data: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.
     }
     let hits: Vec<Hit> = p.search(debug, o.filter, o.limit)?
     if hits.is_empty() {
-        fail Fail { what: "no symbol name contains `${o.filter}`" }
+        let what: str = if o.filter.len() > 0 {
+            "no symbol name contains `${o.filter}`"
+        } else {
+            "the binary names no symbols (a PE binary needs --pdb beyond its exports)"
+        }
+        fail Fail { what }
     }
     if o.json {
         print("${std.json.encode(symbol_rows(p.image, hits))}\n")?

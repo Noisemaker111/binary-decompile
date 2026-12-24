@@ -108,37 +108,69 @@ Last measured:
 - Decoding: 902,002 instructions of those three libraries give the same text and p-code as Ghidra;
   of 14.3 million in the game binary, 2 differ (16-byte encodings, longer than x86 allows, which
   this tool refuses).
-- Layouts: 39,677 members of 3,000 classes from the game PDB match `llvm-pdbutil`.
+- Layouts: 44,039 members of 2,296 classes from the game PDB match `llvm-pdbutil`.
 
 ## Speed
 
 ![Benchmarks](benchmarks/binary-decompile-bench.png)
 
-Median wall time on Linux (Windows has not been timed), on a shared Xeon E3-1270 v6 (8 threads), load average 3 to 15.
+Linux only (Windows has not been timed), on a shared Xeon E3-1270 v6 (8 threads) with load average
+12 to 26. Both tools alternate, so they see the same load. A cold run reads private copies of the
+inputs that were checked to be out of the OS cache; system libraries stay cached for both. Raw
+samples are in [benchmarks/results](benchmarks/results).
+The chart's last panel is [runtime-hook](https://github.com/Noisemaker111/runtime-hook) against
+Frida, measured by that repository's `scripts/bench_frida.py`.
 
-| One command, new process | `binary-decompile` | Java Ghidra 12.2 headless |
+### The same whole job on both sides
+
+Median wall time, warm cache / cold cache.
+
+| Job | `binary-decompile` | The other tool |
 | --- | --- | --- |
-| Decompile a 90th-percentile function of `bash`, SQLite, glibc | 96–135 ms, 26 MB | 9.7–13.2 s, 520 MB (project already analyzed) |
-| The first time (import and analysis) | the same | 114–218 s |
+| Every type of a 336 MB PDB | 1.8 / 1.6 s, 431 MB | `llvm-pdbutil dump -types`: 16.3 / 16.8 s, 425 MB |
+| Every symbol of that PDB | 0.94 / 1.49 s, 462 MB | `llvm-pdbutil dump -publics`: 1.26 / 1.67 s, 206 MB |
+| Every symbol of `node` (127 MB ELF), demangled | 0.47 / 0.61 s, 132 MB | `nm -C`: 0.79 / 1.07 s, 135 MB |
+| The same without demangling | it always demangles | `nm`: 0.43 / 0.53 s, **faster than us** |
+| C of all 1,898 functions of `bash` | 38 / 36 s, 0.5 GB | Java Ghidra, already analyzed: 46 / 47 s, 1.1 GB; with import: 191 / 167 s |
+| C of all 1,453 functions of SQLite | 26 / 26 s, 0.5 GB | Java Ghidra, already analyzed: 43 / 48 s, 1.1 GB; with import: 139 / 137 s |
 
-Once both are running (`batch` against a Ghidra script that stays up), 200 random functions take
-about the same per function: 34–62 ms against 32–75 ms. Java Ghidra has whole-program analysis,
-so its C is often richer.
+The outputs hold the same items, not the same text:
 
-| Large game binary (82 MB, 336 MB PDB) | Median |
-| --- | --- |
-| `decompile`, 105 and 511 byte methods | 224 and 255 ms |
-| `decompile`, 9,843 byte method (1,607 lines of C) | 4.9 s |
-| `struct AActor` (`llvm-pdbutil dump -types`: 8.8 s) | 83 ms |
-| `symbols --filter` (`llvm-pdbutil dump -publics`: 742 ms) | 121 ms |
-| `disasm` (GNU `objdump`, without PDB names: 48 ms) | 117 ms |
+- Types: every class name LLVM sees defined is in our dump (none missing). We print each class's
+  laid-out fields and offsets (60 MB); LLVM prints every raw record, methods included (447 MB).
+- Symbols: none of LLVM's 216,046 publics or `nm`'s 141,807 symbols is missing from ours. We also
+  list procedures and data from the PDB (284,350 lines).
+- C: both wrote every function asked for. Java Ghidra analyzes the whole program first, and its C is
+  shorter (97,000 lines of `bash` against 148,000) and often better.
+- The first C arrives after 0.2 s, against 13 to 15 s for Java Ghidra on an analyzed project and two
+  to three minutes with import.
 
-To repeat it (needs GNU `time` and `objdump`, `llvm-pdbutil`, Java and an unpacked Ghidra release):
+The decompiler engine is Ghidra's in both, so once everything is loaded the per-function speed is
+close: over 200 functions, 61 to 77 ms against 68 to 94 (`bash`), 44 to 55 against 50 to 74
+(SQLite), and 36 to 43 against 21 to 35 (glibc, where Java Ghidra is faster).
+
+### One question
+
+Here the two tools do not do the same work: this is what it costs to get one answer.
+
+| Question | `binary-decompile` | Otherwise |
+| --- | --- | --- |
+| C of one 90th-percentile function of `bash`, SQLite, glibc | 0.10 to 0.17 s | Java Ghidra, already analyzed: 12 to 36 s |
+| Layout of `AActor` | 0.17 s | `llvm-pdbutil` has to dump all types: 18 s |
+| PDB symbols containing `PhysWalking` | 0.27 s | `llvm-pdbutil dump -publics \| grep`: 1.9 s |
+| ELF symbols containing a name | 5 to 8 ms | `nm -D \| grep`: 57 to 97 ms |
+| C of a 105, 511 and 9,843 byte method of the game binary | 0.56, 0.41, 7.2 s | not timed with Java Ghidra |
+| Disassemble one function | 0.23 s, with PDB names | GNU `objdump`, without them: 0.08 s, **faster than us** |
+
+To repeat it (needs GNU `time`, `nm` and `objdump`, `llvm-pdbutil`, Java and an unpacked Ghidra
+release):
 
 ```sh
-python3 -I benchmarks/bench.py --tool binary-decompile --ghidra ghidra_12.2_PUBLIC \
-    --pe Game.exe --pdb Game.pdb --out benchmarks/results/timings.json /usr/bin/bash
-python3 -I benchmarks/correctness.py /usr/bin/bash
+B="python3 -I benchmarks/bench.py --tool binary-decompile --ghidra ghidra_12.2_PUBLIC"
+$B --section bulk --bulk types,symbols --pe Game.exe --pdb Game.pdb --symtab "$(which node)" \
+    --out benchmarks/results/bulk.json
+$B --section bulk --bulk decompile --cold-runs 3 --out benchmarks/results/bulk-decompile.json /usr/bin/bash
+$B --section targeted --pe Game.exe --pdb Game.pdb --out benchmarks/results/timings.json /usr/bin/bash
 python3 -I benchmarks/chart.py --chrome chromium
 ```
 

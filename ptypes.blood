@@ -1,0 +1,458 @@
+namespace binary_decompile
+
+// PDB types as the decompiler reads them. A type is referenced by name and id; the decompiler then
+// asks for its definition. Definitions are sent in full only near the function being decompiled
+// (`limit` pointer hops away); farther ones carry their size alone, or the whole program's types
+// would follow one another in.
+
+pub const ID_TYPE: u64 = 0x8000_0000_0000_0000
+pub const ID_VTABLE: u64 = 0x4000_0000_0000_0000
+pub const ID_CODE: u64 = 0x2000_0000_0000_0000
+
+pub struct Core {
+    name: str
+    size: u64
+    meta: str
+    ischar: bool = false
+    utf: bool = false
+}
+
+/// The built-in types; a core type's id is its position plus one.
+pub fn core_types() -> Vec<Core> {
+    [
+        Core { name: "void", size: 0, meta: "void" },
+        Core { name: "undefined1", size: 1, meta: "unknown" },
+        Core { name: "undefined2", size: 2, meta: "unknown" },
+        Core { name: "undefined4", size: 4, meta: "unknown" },
+        Core { name: "undefined8", size: 8, meta: "unknown" },
+        Core { name: "code", size: 1, meta: "code" },
+        Core { name: "char", size: 1, meta: "int", ischar: true },
+        Core { name: "schar", size: 1, meta: "int" },
+        Core { name: "uchar", size: 1, meta: "uint" },
+        Core { name: "wchar_t", size: 2, meta: "int", utf: true },
+        Core { name: "char16_t", size: 2, meta: "uint", utf: true },
+        Core { name: "char32_t", size: 4, meta: "uint", utf: true },
+        Core { name: "bool", size: 1, meta: "bool" },
+        Core { name: "int", size: 4, meta: "int" },
+        Core { name: "uint", size: 4, meta: "uint" },
+        Core { name: "short", size: 2, meta: "int" },
+        Core { name: "ushort", size: 2, meta: "uint" },
+        Core { name: "longlong", size: 8, meta: "int" },
+        Core { name: "ulonglong", size: 8, meta: "uint" },
+        Core { name: "long", size: 4, meta: "int" },
+        Core { name: "ulong", size: 4, meta: "uint" },
+        Core { name: "int16", size: 16, meta: "int" },
+        Core { name: "uint16", size: 16, meta: "uint" },
+        Core { name: "float", size: 4, meta: "float" },
+        Core { name: "double", size: 8, meta: "float" },
+    ]
+}
+
+priv fn core_name(kind: u32) -> str fails { Fail } {
+    let _ = simple_base(kind)?
+    if kind == 0x10 || kind == 0x68 { return "schar" }
+    if kind == 0x20 || kind == 0x69 || kind == 0x7c { return "uchar" }
+    if kind == 0x70 { return "char" }
+    if kind == 0x71 { return "wchar_t" }
+    if kind == 0x7a { return "char16_t" }
+    if kind == 0x7b { return "char32_t" }
+    if kind == 0x11 || kind == 0x72 { return "short" }
+    if kind == 0x21 || kind == 0x73 || kind == 0x31 || kind == 0x46 { return "ushort" }
+    if kind == 0x12 { return "long" }
+    if kind == 0x22 { return "ulong" }
+    if kind == 0x74 || kind == 0x08 { return "int" }
+    if kind == 0x75 || kind == 0x32 { return "uint" }
+    if kind == 0x13 || kind == 0x76 { return "longlong" }
+    if kind == 0x23 || kind == 0x77 || kind == 0x33 { return "ulonglong" }
+    if kind == 0x14 || kind == 0x78 { return "int16" }
+    if kind == 0x24 || kind == 0x79 { return "uint16" }
+    if kind == 0x40 { return "float" }
+    if kind == 0x41 || kind == 0x42 { return "double" }
+    if kind == 0x30 { return "bool" }
+    "void"
+}
+
+pub fn enc_core(mut e: Enc, name: str) {
+    let cores: Vec<Core> = core_types()
+    for i in 0..cores.len() {
+        if cores[i].name == name {
+            e.open(ELEM_TYPEREF)
+            e.text(AT_NAME, name)
+            e.uint(AT_ID, i + 1)
+            e.close(ELEM_TYPEREF)
+            return
+        }
+    }
+}
+
+pub fn enc_void(mut e: Enc) {
+    e.open(ELEM_VOID)
+    e.close(ELEM_VOID)
+}
+
+/// Untyped storage of `size` bytes.
+pub fn enc_unknown(mut e: Enc, size: u64) {
+    if size == 1 || size == 2 || size == 4 || size == 8 {
+        enc_core(mut e, "undefined$size")
+        return
+    }
+    let n: u64 = if size == 0 { 1 } else { size }
+    enc_array_open(mut e, n, n)
+    enc_core(mut e, "undefined1")
+    e.close(ELEM_TYPE)
+}
+
+pub fn enc_pointer_open(mut e: Enc, size: u64) {
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, "")
+    e.text(AT_METATYPE, "ptr")
+    e.int(AT_SIZE, size.to_i64())
+}
+
+pub fn enc_array_open(mut e: Enc, size: u64, count: u64) {
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, "")
+    e.text(AT_METATYPE, "array")
+    e.int(AT_SIZE, size.to_i64())
+    e.int(AT_ARRAYSIZE, count.to_i64())
+}
+
+priv fn enc_typeref(mut e: Enc, name: str, id: u64) {
+    e.open(ELEM_TYPEREF)
+    e.text(AT_NAME, name)
+    e.uint(AT_ID, id)
+    e.close(ELEM_TYPEREF)
+}
+
+pub fn code_name(ti: u32) -> str {
+    "fn_${hex(ti.to_u64())}"
+}
+
+/// A use of type `ti`.
+pub fn enc_type(mut e: Enc, mut d: Debug, data: [u8], ti: u32) fails { Fail } {
+    if ti < 0x1000 {
+        if ti == T_NULLPTR {
+            enc_pointer_open(mut e, 8)
+            enc_void(mut e)
+            e.close(ELEM_TYPE)
+            return
+        }
+        let kind: u32 = ti & 0xff
+        let ptr: u64 = simple_pointer(ti)?
+        if ptr != 0 { enc_pointer_open(mut e, ptr) }
+        if kind == 0x03 || kind == 0x00 {
+            enc_void(mut e)
+        } else {
+            enc_core(mut e, core_name(kind)?)
+        }
+        if ptr != 0 { e.close(ELEM_TYPE) }
+        return
+    }
+    let r: Rec = d.types.record(d.pdb, data, ti)?
+    if r.kind == LF_MODIFIER || r.kind == LF_BITFIELD {
+        enc_type(mut e, mut d, data, read_u32(r.data, 0)?)?
+    } else if r.kind == LF_POINTER {
+        let q: PointerRec = parse_pointer(r)?
+        let mode: u32 = (q.attr >> 5) & 7
+        let size: u64 = ((q.attr >> 13) & 0x3f).to_u64()
+        if mode == 2 || mode == 3 {
+            enc_unknown(mut e, size)
+            return
+        }
+        enc_pointer_open(mut e, size)
+        enc_type(mut e, mut d, data, q.target)?
+        e.close(ELEM_TYPE)
+    } else if r.kind == LF_ARRAY {
+        let elem: u32 = read_u32(r.data, 0)?
+        let c: Cur = Cur { at: 8 }
+        let total: u64 = numeric(r.data, mut c)?
+        let each: u64 = d.types.size_of(d.pdb, data, elem)?
+        if each == 0 || total == 0 || total % each != 0 {
+            enc_unknown(mut e, total)
+            return
+        }
+        enc_array_open(mut e, total, total / each)
+        enc_type(mut e, mut d, data, elem)?
+        e.close(ELEM_TYPE)
+    } else if r.kind == LF_VTSHAPE {
+        enc_unknown(mut e, 8)
+    } else if r.kind == LF_PROCEDURE || r.kind == LF_MFUNCTION {
+        enc_typeref(mut e, code_name(ti), ID_CODE | ti.to_u64())
+    } else if is_udt(r.kind) {
+        let def: u32 = d.types.define(d.pdb, data, ti)?
+        let u: Udt = d.types.udt(d.pdb, data, def)?
+        enc_typeref(mut e, u.name, ID_TYPE | def.to_u64())
+    } else {
+        fail Fail { what: "unsupported PDB type record 0x${hex(r.kind.to_u64())} at index 0x${hex(ti.to_u64())}" }
+    }
+}
+
+/// How far each class is from what is being decompiled, and the layouts read on the way.
+pub struct TypeState {
+    levels: Map<u32, u32>
+    limit: u32
+    slots: Map<u32, u64>
+    layouts: Vec<Layout>
+}
+
+pub fn TypeState.new(limit: u32) -> TypeState {
+    TypeState { levels: Map.new(), limit, slots: Map.new(), layouts: [] }
+}
+
+priv fn layout_slot(mut st: TypeState, mut d: Debug, data: [u8], ti: u32) -> u64 fails { Fail } {
+    if st.slots.lookup(ti) is .Some(i) { return i }
+    let l: Layout = d.types.layout(d.pdb, data, ti)?
+    let i: u64 = st.layouts.len()
+    st.layouts.push(move l)
+    st.slots.insert(ti, i)
+    i
+}
+
+/// Follows modifiers, arrays and pointers from `ti` to the class it names, counting pointer hops.
+priv fn class_behind(mut d: Debug, data: [u8], ti: u32, level: u32, mut out: Vec<(u32, u32)>) fails { Fail } {
+    let cur: u32 = ti
+    let hops: u32 = level
+    for _ in 0u32..32u32 {
+        if cur < 0x1000 { return }
+        let r: Rec = d.types.record(d.pdb, data, cur)?
+        if r.kind == LF_MODIFIER || r.kind == LF_ARRAY || r.kind == LF_BITFIELD {
+            cur = read_u32(r.data, 0)?
+        } else if r.kind == LF_POINTER {
+            let q: PointerRec = parse_pointer(r)?
+            cur = q.target
+            hops += 1
+        } else {
+            if is_udt(r.kind) && r.kind != LF_ENUM {
+                let def: u32 = d.types.define(d.pdb, data, cur)?
+                out.push((def, hops))
+            }
+            return
+        }
+    }
+}
+
+/// Records that `ti` is used `level` pointer hops away, and so are the classes its fields name.
+pub fn reach(mut st: TypeState, mut d: Debug, data: [u8], ti: u32, level: u32) fails { Fail } {
+    let queue: Vec<(u32, u32)> = []
+    class_behind(mut d, data, ti, level, mut queue)?
+    let head: u64 = 0
+    while head < queue.len() {
+        let item: (u32, u32) = queue[head]
+        head += 1
+        let cls: u32 = item.0
+        let lv: u32 = item.1
+        if st.levels.lookup(cls) is .Some(old) && old <= lv { continue }
+        st.levels.insert(cls, lv)
+        if lv > st.limit { continue }
+        let u: Udt = d.types.udt(d.pdb, data, cls)?
+        if u.fwdref { continue }
+        let i: u64 = layout_slot(mut st, mut d, data, cls)?
+        for k in 0..st.layouts[i].fields.len() {
+            if st.layouts[i].fields[k].kind != FIELD_MEMBER { continue }
+            let ft: u32 = st.layouts[i].fields[k].ti
+            class_behind(mut d, data, ft, lv, mut queue)?
+        }
+    }
+}
+
+priv fn enc_incomplete(mut e: Enc, name: str, id: u64, meta: str, size: u64) {
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, name)
+    e.uint(AT_ID, id)
+    e.text(AT_METATYPE, meta)
+    e.int(AT_SIZE, size.to_i64())
+    e.boolean(AT_INCOMPLETE, true)
+    e.close(ELEM_TYPE)
+}
+
+priv fn signed_kind(ti: u32) -> bool {
+    ti == 0x10 || ti == 0x11 || ti == 0x12 || ti == 0x13 || ti == 0x68 || ti == 0x70 || ti == 0x72 || ti == 0x74 || ti == 0x76
+}
+
+priv fn enc_enum(mut e: Enc, mut d: Debug, data: [u8], ti: u32, u: Udt) fails { Fail } {
+    let size: u64 = d.types.size_of(d.pdb, data, u.base)?
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, u.name)
+    e.uint(AT_ID, ID_TYPE | ti.to_u64())
+    e.text(AT_METATYPE, if signed_kind(u.base) { "enum_int" } else { "enum_uint" })
+    e.int(AT_SIZE, size.to_i64())
+    if !u.fwdref {
+        for v in d.types.enumerators(d.pdb, data, ti)? {
+            e.open(ELEM_VAL)
+            e.text(AT_NAME, v.name)
+            e.int(AT_VALUE, v.value.to_i64())
+            e.close(ELEM_VAL)
+        }
+    }
+    e.close(ELEM_TYPE)
+}
+
+priv fn enc_member(mut e: Enc, mut st: TypeState, mut d: Debug, data: [u8], slot: u64, k: u64, offset: u64, ordinal: u64) fails { Fail } {
+    let name: str = st.layouts[slot].fields[k].name.clone()
+    let ti: u32 = st.layouts[slot].fields[k].ti
+    let bits: u32 = st.layouts[slot].fields[k].bits
+    let bit: u32 = st.layouts[slot].fields[k].bit
+    if bits != 0 {
+        e.open(ELEM_BITFIELD)
+        e.text(AT_NAME, name)
+        e.int(AT_ID, ordinal.to_i64())
+        e.int(AT_OFFSET, offset.to_i64())
+        e.int(AT_FIRST, bit.to_i64())
+        e.int(AT_SIZE, bits.to_i64())
+        enc_type(mut e, mut d, data, ti)?
+        e.close(ELEM_BITFIELD)
+    } else {
+        e.open(ELEM_FIELD)
+        e.text(AT_NAME, name)
+        e.int(AT_OFFSET, offset.to_i64())
+        enc_type(mut e, mut d, data, ti)?
+        e.close(ELEM_FIELD)
+    }
+}
+
+priv fn enc_vfptr(mut e: Enc, mut d: Debug, data: [u8], cls: u32, name: str, offset: u64) fails { Fail } {
+    e.open(ELEM_FIELD)
+    e.text(AT_NAME, if offset == 0 { "__vfptr".clone() } else { "__vfptr_${hex(offset)}" })
+    e.int(AT_OFFSET, offset.to_i64())
+    enc_pointer_open(mut e, 8)
+    if offset == 0 && !d.types.vtable(d.pdb, data, cls)?.is_empty() {
+        enc_typeref(mut e, "$name::vftable", ID_VTABLE | cls.to_u64())
+    } else {
+        enc_pointer_open(mut e, 8)
+        enc_void(mut e)
+        e.close(ELEM_TYPE)
+    }
+    e.close(ELEM_TYPE)
+    e.close(ELEM_FIELD)
+}
+
+/// One slot of the flattened layout, ordered so that overlaps can be dropped.
+@derive(Copy)
+priv struct Placed {
+    offset: u64
+    bit: u32
+    index: u64
+}
+
+/// The definition of the class, struct, union or enum `ti`.
+pub fn enc_udt(mut e: Enc, mut st: TypeState, mut d: Debug, data: [u8], ti: u32) fails { Fail } {
+    let u: Udt = d.types.udt(d.pdb, data, ti)?
+    if u.kind == LF_ENUM {
+        enc_enum(mut e, mut d, data, ti, u)?
+        return
+    }
+    let meta: str = if u.kind == LF_UNION { "union" } else { "struct" }
+    if st.levels.lookup(ti).is_none() {
+        reach(mut st, mut d, data, ti, st.limit)?
+    }
+    let level: u32 = st.levels.lookup(ti) ?? st.limit
+    if u.fwdref || level > st.limit || u.size == 0 {
+        enc_incomplete(mut e, u.name, ID_TYPE | ti.to_u64(), meta, if u.fwdref { 0 } else { u.size })
+        return
+    }
+    let slot: u64 = layout_slot(mut st, mut d, data, ti)?
+    let order: Vec<Placed> = []
+    for k in 0..st.layouts[slot].fields.len() {
+        let kind: u8 = st.layouts[slot].fields[k].kind
+        if kind != FIELD_MEMBER && kind != FIELD_VFPTR { continue }
+        order.push(Placed { offset: st.layouts[slot].fields[k].offset, bit: st.layouts[slot].fields[k].bit, index: k })
+    }
+    order.sort_by { a, b => a.offset.cmp(b.offset).then(a.bit.cmp(b.bit)).then(a.index.cmp(b.index)) }
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, u.name)
+    e.uint(AT_ID, ID_TYPE | ti.to_u64())
+    e.text(AT_METATYPE, meta)
+    e.int(AT_SIZE, u.size.to_i64())
+    // Bit position up to which the struct is occupied.
+    let used: u64 = 0
+    let ordinal: u64 = 0
+    for item in order {
+        let k: u64 = item.index
+        let size: u64 = st.layouts[slot].fields[k].size
+        let bits: u32 = st.layouts[slot].fields[k].bits
+        if size == 0 || item.offset + size > u.size { continue }
+        let union_: bool = u.kind == LF_UNION
+        if union_ && (item.offset != 0 || bits != 0) { continue }
+        let start: u64 = item.offset * 8 + if bits != 0 { item.bit.to_u64() } else { 0 }
+        let stop: u64 = if bits != 0 { start + bits.to_u64() } else { start + size * 8 }
+        if !union_ && start < used { continue }
+        used = stop
+        if st.layouts[slot].fields[k].kind == FIELD_VFPTR {
+            enc_vfptr(mut e, mut d, data, ti, u.name, item.offset)?
+        } else {
+            enc_member(mut e, mut st, mut d, data, slot, k, item.offset, ordinal)?
+        }
+        ordinal += 1
+    }
+    e.close(ELEM_TYPE)
+}
+
+/// The virtual table of class `cls`, one pointer per known slot.
+pub fn enc_vtable(mut e: Enc, mut d: Debug, data: [u8], cls: u32) fails { Fail } {
+    let u: Udt = d.types.udt(d.pdb, data, cls)?
+    let slots: Vec<Slot> = d.types.vtable(d.pdb, data, cls)?
+    slots.sort_by { a, b => a.offset.cmp(b.offset) }
+    let size: u64 = 0
+    for s in slots {
+        if s.offset + 8 > size { size = s.offset + 8 }
+    }
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, "${u.name}::vftable")
+    e.uint(AT_ID, ID_VTABLE | cls.to_u64())
+    e.text(AT_METATYPE, "struct")
+    e.int(AT_SIZE, size.to_i64())
+    let used: u64 = 0
+    let seen: Set<str> = Set.new()
+    for s in slots {
+        if s.offset < used { continue }
+        used = s.offset + 8
+        let name: str = s.name.clone()
+        if !seen.insert(s.name.clone()) { name = "${s.name}_${hex(s.offset)}" }
+        e.open(ELEM_FIELD)
+        e.text(AT_NAME, name)
+        e.int(AT_OFFSET, s.offset.to_i64())
+        enc_pointer_open(mut e, 8)
+        enc_core(mut e, "code")
+        e.close(ELEM_TYPE)
+        e.close(ELEM_FIELD)
+    }
+    e.close(ELEM_TYPE)
+}
+
+/// The function type `ti`, for function pointers.
+pub fn enc_code(mut e: Enc, mut d: Debug, data: [u8], ti: u32) fails { Fail } {
+    let s: Signature = d.types.signature(d.pdb, data, ti)?
+    e.open(ELEM_TYPE)
+    e.text(AT_NAME, code_name(ti))
+    e.uint(AT_ID, ID_CODE | ti.to_u64())
+    e.text(AT_METATYPE, "code")
+    e.int(AT_SIZE, 1)
+    e.open(ELEM_PROTOTYPE)
+    e.int(AT_EXTRAPOP, 8)
+    e.text(AT_MODEL, if s.this != 0 { "__thiscall" } else { "__fastcall" })
+    if s.variadic { e.boolean(AT_DOTDOTDOT, true) }
+    if s.params.is_empty() && s.this == 0 && !s.variadic { e.boolean(AT_VOIDLOCK, true) }
+    e.open(ELEM_RETURNSYM)
+    e.boolean(AT_TYPELOCK, true)
+    e.open(ELEM_ADDR)
+    e.close(ELEM_ADDR)
+    enc_type(mut e, mut d, data, s.ret)?
+    e.close(ELEM_RETURNSYM)
+    e.open(ELEM_INTERNALLIST)
+    let params: Vec<u32> = []
+    if s.this != 0 { params.push(s.this) }
+    for t in s.params {
+        params.push(t)
+    }
+    for t in params {
+        e.open(ELEM_PARAM)
+        e.boolean(AT_TYPELOCK, true)
+        e.open(ELEM_ADDR)
+        e.close(ELEM_ADDR)
+        enc_type(mut e, mut d, data, t)?
+        e.close(ELEM_PARAM)
+    }
+    e.close(ELEM_INTERNALLIST)
+    e.close(ELEM_PROTOTYPE)
+    e.close(ELEM_TYPE)
+}

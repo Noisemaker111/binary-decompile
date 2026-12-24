@@ -1,0 +1,175 @@
+namespace binary_decompile
+
+// End to end: tests/fixture.cpp is built as a PE with a PDB (clang + lld) and as an ELF (g++), and
+// every command's library path is run against them with the real Ghidra decompiler.
+// Needs `binary-decompile setup`, clang-18, lld-link-18 and g++.
+
+priv fn run_tool(move argv: Vec<str>) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let name: str = argv[0].clone()
+    let command: std.sys.Command = std.sys.argv_command(argv)
+    let out: std.sys.Output = std.sys.Process.run_status(command)?
+    let ok: std.sys.Exit = .Code { code: 0 }
+    if out.status != ok {
+        fail Fail { what: "$name failed: ${out.stderr.trim()}" }
+    }
+}
+
+priv fn build_pe(dir: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    run_tool([
+        "clang-18", "--target=x86_64-pc-windows-msvc", "-O1", "-g", "-gcodeview", "-fno-exceptions", "-fno-rtti",
+        "-c", "tests/fixture.cpp", "-o", "$dir/fixture.obj",
+    ])?
+    run_tool([
+        "lld-link-18", "/nologo", "/debug", "/nodefaultlib", "/entry:start", "/subsystem:console",
+        "/out:$dir/fixture.exe", "/pdb:$dir/fixture.pdb", "$dir/fixture.obj",
+    ])?
+}
+
+priv fn build_elf(dir: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    run_tool([
+        "g++", "-O1", "-nostdlib", "-static", "-fno-pie", "-no-pie", "-fno-exceptions", "-fno-rtti",
+        "-fno-stack-protector", "-e", "start", "tests/fixture.cpp", "-o", "$dir/fixture.elf",
+    ])?
+}
+
+/// The C of each function, from one decompiler process.
+priv fn decompile_each(bin: [u8], pdb: [u8], queries: [str]) -> Vec<str> needs { Cxx, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    let kit: Kit = Kit.locate()?
+    let p: Program = Program.load(bin, pdb)?
+    let s: Session = Session.open(kit, 2)?
+    let n: Native = Native.start(kit, mut s, mut p, bin, pdb)?
+    errdefer n.stop()
+    let out: Vec<str> = []
+    for i in 0..queries.len() {
+        if i > 0 { n.flush(mut s, mut p, bin, pdb)? }
+        let f: Func = locate_function(mut p, pdb, queries[i])?
+        let done: Decompiled = n.decompile(mut s, mut p, bin, pdb, f.addr)?
+        out.push(done.code.clone())
+    }
+    n.stop()
+    out
+}
+
+priv fn expect(text: str, part: str) needs { std.test.Asserts } {
+    if !text.contains(part) {
+        std.test.fail_msg("expected `$part` in:\n$text")
+    }
+}
+
+test "PDB layout, symbols, C and disassembly of a Windows binary" {
+    provide { std.sys.Host } {
+        provide { Cxx } {
+        // Build output stays under the ignored .blood folder, one per test.
+        let dir: str = ".blood/fixture-pe"
+        std.sys.Fs.make_dir_all(dir)?
+        build_pe(dir)?
+        let bin: Vec<u8> = std.sys.Fs.read("$dir/fixture.exe")?
+        let pdb: Vec<u8> = std.sys.Fs.read("$dir/fixture.pdb")?
+
+        // Layout, inherited members included.
+        let d: Debug = Debug.open(pdb)?
+        let row: StructRow = struct_rows_of(mut d, pdb, "Pawn")?[0].clone()
+        assert row.size == 0x38
+        let layout: str = struct_text(row)
+        expect(layout, "0x008     +0xc     Vec3 location;")
+        expect(layout, "0x014.1   +0x4     unsigned int ticking : 3;")
+        expect(layout, "0x020     +0x8     const char* label;")
+        expect(layout, "0x028     +0x8     Pawn* owner;")
+        expect(layout, "0x030     +0x4     int ammo;")
+
+        // Types, parameter names, virtual calls, strings and globals reach the C.
+        let code: Vec<str> = decompile_each(bin, pdb, ["Pawn::Fire", "Actor::Heal", "Actor::Location"])?
+        expect(code[0], "int __thiscall Pawn::Fire(Pawn *this,int count)")
+        expect(code[0], "Actor::Heal(")
+        expect(code[0], "->label = \"fired\";")
+        expect(code[0], "g_total")
+        expect(code[0], "this->__vfptr->Tick")
+        expect(code[1], "void __thiscall Actor::Heal(Actor *this,int amount)")
+        expect(code[1], "this->health")
+        expect(code[2], "__return_storage_ptr__->x = (this->location).x;")
+
+        let p: Program = Program.load(bin, pdb)?
+        let hits: Vec<Hit> = p.search(pdb, "actor::heal", 0)?
+        assert hits.len() == 1 && hits[0].name == "Actor::Heal" && hits[0].size > 0
+        let kit: Kit = Kit.locate()?
+        let f: Func = locate_function(mut p, pdb, "Pawn::Fire")?
+        let listing: str = disasm_text(disassemble(mut p, bin, pdb, kit.sleigh()?, f, 0)?)
+        expect(listing, "; Actor::Heal")
+        expect(listing, "; g_total")
+        }
+    }
+}
+
+test "an ELF binary with symbols and no types" {
+    provide { std.sys.Host } {
+        provide { Cxx } {
+        // Build output stays under the ignored .blood folder, one per test.
+        let dir: str = ".blood/fixture-elf"
+        std.sys.Fs.make_dir_all(dir)?
+        build_elf(dir)?
+        let bin: Vec<u8> = std.sys.Fs.read("$dir/fixture.elf")?
+        let none: Vec<u8> = []
+        let code: Vec<str> = decompile_each(bin, none, ["Actor::Heal", "_ZN4Pawn4FireEi"])?
+        expect(code[0], "Actor::Heal(longlong param_1,int param_2)")
+        expect(code[0], "100")
+        expect(code[1], "\"fired\"")
+        expect(code[1], "g_total")
+        }
+    }
+}
+
+test "a PDB from another build and an unknown name fail" {
+    provide { std.sys.Host } {
+        provide { Cxx } {
+        // Build output stays under the ignored .blood folder, one per test.
+        let dir: str = ".blood/fixture-refusals"
+        std.sys.Fs.make_dir_all(dir)?
+        build_pe(dir)?
+        let bin: Vec<u8> = std.sys.Fs.read("$dir/fixture.exe")?
+        let pdb: Vec<u8> = std.sys.Fs.read("$dir/fixture.pdb")?
+
+        let other: Vec<u8> = pdb.clone()
+        let msf: Msf = Msf.open(pdb)?
+        // Flip one byte of the PDB's signature inside its info stream.
+        let at: u64 = msf.blocks[msf.first[1]] * msf.block_size + 12
+        other[at] = other[at] ^ 0xff
+        let refused: str = try {
+            let _ = Program.load(bin, other)?
+            "loaded"
+        } catch {
+            Fail { what } => what
+        }
+        expect(refused, "does not belong to this binary")
+
+        let p: Program = Program.load(bin, pdb)?
+        let missing: str = try {
+            let _ = locate_function(mut p, pdb, "Pawn::Fly")?
+            "found"
+        } catch {
+            Fail { what } => what
+        }
+        expect(missing, "no symbol named `Pawn::Fly`")
+        }
+    }
+}
+
+test "demangled names" {
+    provide { Cxx } {
+        let cases: [(str, str)] = [
+            ("?GetActorBounds@AActor@@QEBAX_NAEAUFVector@@1@Z", "AActor::GetActorBounds"),
+            ("??0UObject@@QEAA@AEBVFObjectInitializer@@@Z", "UObject::UObject"),
+            ("??1?$$TArray@HVFDefaultAllocator@@@@QEAA@XZ", "TArray<int,FDefaultAllocator>::~TArray<int,FDefaultAllocator>"),
+            ("??_7AActor@@6B@", "AActor::`vftable'"),
+            ("?Empty@?$$TArray@PEAVAActor@@VFDefaultAllocator@@@@QEAAXH@Z", "TArray<AActor *,FDefaultAllocator>::Empty"),
+            ("??$$Cast@VAPawn@@VAActor@@@@YAPEAVAPawn@@PEAVAActor@@@Z", "Cast<APawn,AActor>"),
+            ("??_R0?AVUObject@icu_53@@@8", "icu_53::UObject `RTTI Type Descriptor'"),
+            ("_ZN5Actor4HealEi", "Actor::Heal(int)"),
+            ("?not a mangled name", "?not a mangled name"),
+        ]
+        for c in cases {
+            std.test.assert_eq(c.0, demangle(c.0), c.1.clone())
+        }
+        assert bare_name("Actor::Location() const") == "Actor::Location"
+        assert bare_name("Call::operator()(int)") == "Call::operator()"
+    }
+}

@@ -168,3 +168,16 @@ pub fn never_returns(name: str) -> bool {
     }
     false
 }
+
+/// The compiler-spec call fixup that replaces calls to this runtime helper, or empty.
+pub fn call_fixup(name: str) -> str {
+    if name == "__chkstk" || name == "__chkstk2" || name == "___chkstk_ms" || name == "_alloca_probe" || name == "_alloca_probe2" {
+        "alloca_probe"
+    } else if name == "_guard_dispatch_icall" {
+        "guard_dispatch_icall"
+    } else if name == "__security_check_cookie" {
+        "security_check_cookie"
+    } else {
+        ""
+    }
+}

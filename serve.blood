@@ -135,6 +135,55 @@ priv fn get_pcode(mut s: Session, p: Program, bin: [u8], a: Addr, mut out: std.b
     packed_reply(mut out, e)
 }
 
+priv fn enc_op(mut e: Enc, opc: u8, out: Option<VData>, ins: [VData], load_space: Option<u32>) {
+    e.open(ELEM_OP)
+    e.int(AT_CODE, opc.to_i64())
+    e.int(AT_SIZE, ins.len().to_i64() + if load_space.is_some() { 1 } else { 0 })
+    if out is .Some(v) {
+        enc_varnode(mut e, v)
+    } else {
+        enc_void(mut e)
+    }
+    if load_space is .Some(space) {
+        e.open(ELEM_SPACEID)
+        e.space(AT_NAME, space)
+        e.close(ELEM_SPACEID)
+    }
+    for i in 0..ins.len() {
+        enc_varnode(mut e, ins[i])
+    }
+    e.close(ELEM_OP)
+}
+
+/// The p-code that stands in for a call to a runtime helper (the compiler spec's call fixups).
+priv fn call_fixup_pcode(mut s: Session, p: Program, bin: [u8], name: str, at: u64, mut out: std.bytes.Bytes) fails { Fail } {
+    let bytes: Vec<u8> = []
+    let _ = p.image.copy_at(bin, at, 16, mut bytes)
+    s.sleigh.decode(mut s.insn, at, bytes)?
+    let constant: u32 = 0
+    let unique: u32 = s.sleigh.sla.unique_space
+    let ram: u32 = s.sleigh.sla.default_space
+    let e: Enc = Enc.new()
+    e.open(ELEM_INST)
+    e.int(AT_OFFSET, s.insn.length.to_i64())
+    attr_addr(mut e, ram, at, 0)
+    if name == "alloca_probe" {
+        let sp: VData = s.sleigh.register("RSP")?
+        enc_op(mut e, 19, .Some(sp), [sp, VData { space: constant, offset: 8, size: 8 }], .None)
+    } else if name == "security_check_cookie" {
+        let tmp: VData = VData { space: unique, offset: 0x1000_0000, size: 4 }
+        enc_op(mut e, 1, .Some(tmp), [VData { space: constant, offset: 0, size: 4 }], .None)
+    } else if name == "guard_dispatch_icall" {
+        let target: VData = VData { space: unique, offset: 0x1000_0008, size: 8 }
+        enc_op(mut e, OPC_LOAD, .Some(target), [s.sleigh.register("RAX")?], .Some(ram))
+        enc_op(mut e, 8, .None, [target], .None)
+    } else {
+        fail Fail { what: "the decompiler asked for an unknown call fixup `$name`" }
+    }
+    e.close(ELEM_INST)
+    packed_reply(mut out, e)
+}
+
 // ---- Symbols ----
 
 priv fn doc_open(mut e: Enc) {
@@ -271,6 +320,12 @@ priv fn function_element(mut e: Enc, mut s: Session, mut p: Program, pdb: [u8], 
         enc_void(mut e)
     }
     e.close(ELEM_RETURNSYM)
+    let fixup: str = if p.image.pe { call_fixup(f.name) } else { "" }
+    if fixup.len() > 0 {
+        e.open(ELEM_INJECT)
+        e.text(AT_CONTENT, fixup)
+        e.close(ELEM_INJECT)
+    }
     e.close(ELEM_PROTOTYPE)
     e.close(ELEM_FUNCTION)
 }
@@ -506,6 +561,12 @@ pub fn answer(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], move query: 
     if cmd == CMD_GETPCODE {
         let a: Addr = read_addr(mut q)?
         get_pcode(mut s, p, bin, a, mut out)?
+    } else if cmd == CMD_GETCALLFIXUP {
+        let args: Args = read_args(mut q)?
+        // `<context>` holds the address of the call being replaced.
+        let _ = q.open()?
+        let a: Addr = read_addr(mut q)?
+        call_fixup_pcode(mut s, p, bin, args.name, a.offset, mut out)?
     } else if cmd == CMD_GETBYTES {
         let a: Addr = read_addr(mut q)?
         let bytes: Vec<u8> = []

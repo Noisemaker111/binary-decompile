@@ -30,6 +30,7 @@ pub const ELEM_SCOPE: u32 = 80
 pub const ELEM_SYMBOLLIST: u32 = 81
 pub const ELEM_COMMENT: u32 = 86
 pub const ELEM_COMMENTDB: u32 = 87
+pub const ELEM_INJECT: u32 = 96
 pub const ELEM_INST: u32 = 98
 pub const ELEM_UNIMPL: u32 = 114
 pub const ELEM_FUNCTION: u32 = 116

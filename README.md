@@ -87,7 +87,7 @@ Measured while building it:
 
 - Decoding: all 241,709 instructions of `/usr/bin/bash` give the same text and p-code as Ghidra.
 - Layouts: 2,296 classes with 44,039 members from a large game PDB match `llvm-pdbutil`.
-- Robustness: 300 random functions of a large game server binary all decompiled; 73 of them carry
+- Robustness: 300 random functions of a large game binary all decompiled; 73 of them carry
   decompiler warnings, mostly removed unreachable blocks.
 
 ## Speed
@@ -102,7 +102,8 @@ On a busy 8-core server (load average 30 to 50), so expect variation:
 | `disasm`, large game binary and PDB | 0.15–0.3 s | |
 | `struct`, large game PDB | 0.4–0.7 s | 150 MB |
 | `decompile`, a mid-sized method of a large game binary | 0.8–2.4 s | 230 MB |
-| `decompile`, a very large method of the same | 2.8–3.6 s | 310 MB |
+| `decompile`, a very large method of the same | 1.4–3.6 s | 310 MB |
 
-The large-binary queries can exceed one second: most of that is reading the PDB's types from disk
-for each new process. `batch` pays the load once.
+Very large methods can take more than one second on a loaded machine. The largest one timed used
+about 0.6 s of CPU; its time on a quiet machine has not been measured. `batch` loads the binary and
+PDB once for many questions.

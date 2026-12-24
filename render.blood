@@ -176,6 +176,9 @@ pub fn locate_function(mut p: Program, pdb: [u8], query: str) -> Func needs { Cx
     if found.is_empty() {
         let near: Vec<Hit> = p.search(pdb, query, 8)?
         let message: str = "no symbol named `$query`"
+        if p.dbg.is_empty() && p.image.pe {
+            message.push(" (no PDB loaded: pass --pdb FILE to name functions in a PE binary)")
+        }
         if !near.is_empty() {
             message.push("; close matches:")
             for h in near {

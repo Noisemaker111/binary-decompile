@@ -7,6 +7,7 @@ usage:
   binary-decompile decompile <bin> [--pdb FILE] <symbol|0xRVA>... [--type-depth N] [--json]
   binary-decompile disasm <bin> [--pdb FILE] <symbol|0xRVA> [--count N] [--json]
   binary-decompile batch <bin> [--pdb FILE]      (one command per stdin line, one JSON reply per line)
+  binary-decompile pcode                         (p-code of `hexaddr hexbytes` stdin lines)
   binary-decompile setup                         (fetch the Ghidra decompiler and x86-64 specs)
 """
 
@@ -194,8 +195,17 @@ priv fn disasm(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sy
 }
 
 priv fn run(o: Opts) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.command == "help" || o.command == "--help" || o.command == "-h" {
+        print("$USAGE\n")?
+        return
+    }
     if o.command == "setup" {
         setup()?
+        return
+    }
+    if o.command == "pcode" {
+        let kit: Kit = Kit.locate()?
+        pcode_lines(kit.sleigh()?)?
         return
     }
     if o.command != "symbols" && o.command != "struct" && o.command != "decompile" && o.command != "disasm" && o.command != "batch" {

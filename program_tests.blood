@@ -149,6 +149,15 @@ test "a PDB from another build and an unknown name fail" {
             Fail { what } => what
         }
         expect(missing, "no symbol named `Pawn::Fly`")
+
+        let bare: Program = Program.load(bin, [])?
+        let unnamed: str = try {
+            let _ = locate_function(mut bare, [], "Pawn::Fly")?
+            "found"
+        } catch {
+            Fail { what } => what
+        }
+        expect(unnamed, "pass --pdb FILE")
         }
     }
 }

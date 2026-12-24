@@ -1,0 +1,62 @@
+namespace binary_decompile
+
+// `pcode`: disassembly and p-code of the instructions given on stdin, one `hexaddr hexbytes` per
+// line, in the format tools/sleigh_oracle.cc prints for Ghidra's C++ SLEIGH.
+
+priv fn nibble(c: u8) -> u8 fails { Fail } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail Fail { what: "pcode input is not hexadecimal" }
+}
+
+priv fn show(mut out: std.bytes.Bytes, s: Sleigh, v: VData) {
+    out.push_str("(${s.sla.spaces[v.space.to_u64()].name},0x${hex(v.offset)},${v.size})")
+}
+
+pub fn pcode_lines(s: Sleigh) needs { std.sys.Stdio } fails { Fail, std.sys.IoError, std.Malformed } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let text: str = input.to_str()?
+    let x: Insn = Insn.new()
+    let p: Pcode = Pcode.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let parts: Vec<str> = line.trim().split(" ")
+        if parts.len() != 2 { fail Fail { what: "pcode input lines are `hexaddr hexbytes`, not `$line`" } }
+        let .Some(addr) = parse_address("0x${parts[0]}") else {
+            fail Fail { what: "bad address `${parts[0]}`" }
+        }
+        let digits: [u8] = parts[1]
+        let bytes: Vec<u8> = []
+        for i in 0..digits.len() / 2 {
+            bytes.push((nibble(digits[i * 2])? << 4) | nibble(digits[i * 2 + 1])?)
+        }
+        try {
+            s.decode(mut x, addr, bytes)?
+            out.push_str("${hex(addr)}: ")
+            let asm: str = s.text(mut x)?
+            out.push_str(asm)
+            if !asm.contains(" ") { out.push_str(" ") }
+            out.push_str(" ;len=${x.length}\n")
+            s.pcode(mut x, mut p)?
+            for op in p.ops {
+                out.push_str("  ${op.opc} ")
+                if op.has_out { show(mut out, s, op.out) } else { out.push_str("-") }
+                for i in 0..op.in_count {
+                    out.push_str(" ")
+                    let v: VData = p.vars[(op.in_start + i).to_u64()]
+                    if i == 0 && (op.opc == OPC_LOAD || op.opc == OPC_STORE) {
+                        out.push_str("[${s.sla.spaces[v.offset].name}]")
+                    } else {
+                        show(mut out, s, v)
+                    }
+                }
+                out.push_str("\n")
+            }
+        } catch {
+            Fail { what } => out.push_str("${hex(addr)}: BAD $what\n"),
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

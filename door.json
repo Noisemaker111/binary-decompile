@@ -1,0 +1,21 @@
+{
+  "format": [
+    {
+      "name": "whitespace and conflict markers",
+      "run": "git diff --check {base} {sha}"
+    }
+  ],
+  "tests": [
+    {
+      "name": "blood check",
+      "when": ["**/*.blood", "**/*.c", "package.blood", "package.lock"],
+      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && blood pkg fetch && blood check --all-errors"
+    }
+  ],
+  "leak": {
+    "public": true
+  },
+  "live": [
+    "~/Projects/binary-decompile"
+  ]
+}

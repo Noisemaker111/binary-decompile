@@ -98,7 +98,7 @@ tools/sleigh-parity.sh /usr/bin/bash                          # p-code against G
 python3 -I tools/parity.py Game.exe Game.pdb --sample 3000    # layouts against llvm-pdbutil
 ```
 
-`blood test` needs `setup`, `clang-18`, `lld-link-18` and `g++`.
+`blood test` needs `setup`, `clang-18`, `lld-link-18` and `g++`. `door` ([door.json](door.json)) runs `blood check --all-errors`, diff/leak checks, and doc sync before landing on `main`.
 
 Last measured:
 

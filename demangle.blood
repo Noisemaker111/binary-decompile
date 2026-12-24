@@ -3,7 +3,7 @@ namespace binary_decompile
 // Symbol names: Itanium (ELF) through the C++ runtime, MSVC (PDB publics) down to the qualified
 // name. A name that cannot be demangled is shown as it is in the file.
 
-extern service Cxx {
+shareable extern service Cxx {
     fn itanium(name: [u8], mut out: [u8]) -> i64 = "bd_itanium_demangle";
 }
 
@@ -12,19 +12,19 @@ pub fn demangle_itanium(name: str) -> Option<str> needs { Cxx } {
     // Compiler clone suffixes (`.cold`, `.part.0`) are not part of the mangling.
     let cut: u64 = name.find(".") catch { _ => name.len() }
     let core: str = name[0..cut].clone()
-    let out: Vec<u8> = []
-    for _ in 0u64..512u64 {
-        out.push(0)
-    }
-    let n: i64 = Cxx.itanium(core, mut out)
+    let small: [u8; 512] = [0; 512]
+    let n: i64 = Cxx.itanium(core, mut small)
     if n < 0 { return .None }
-    if n.to_u64() > out.len() {
+    let text: str = if n.to_u64() <= small.len() {
+        std.text.from_utf8_lossy(small[0..n.to_u64()])
+    } else {
+        let out: Vec<u8> = []
         while out.len() < n.to_u64() {
             out.push(0)
         }
         let _ = Cxx.itanium(core, mut out)
+        std.text.from_utf8_lossy(out.view_of())
     }
-    let text: str = std.text.from_utf8_lossy(out[0..n.to_u64()])
     if cut < name.len() {
         text.push(" [clone ")
         text.push(name[cut..name.len()])
@@ -505,10 +505,47 @@ priv fn msvc_parse(name: str) -> str fails { std.Malformed } {
     m.symbol()?
 }
 
+/// `?name@Inner@Outer@@...` with plain identifiers only, which most decorated names are: the parser
+/// below gives the same answer, this one without building a list of the parts.
+priv fn plain_qualified(name: str) -> Option<str> {
+    let b: [u8] = name
+    let end: u64 = 1
+    let start: u64 = 1
+    loop (i: u64 = 1) {
+        if i >= b.len() { return .None }
+        let c: u8 = b[i]
+        if c == '?' || c == '$' { return .None }
+        if i == start && c >= '0' && c <= '9' { return .None }
+        if c == '@' {
+            if i == start {
+                end = i
+                break
+            }
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    if end == 1 { return .None }
+    let out: str = ""
+    let right: u64 = end - 1
+    let at: u64 = right
+    while at > 1 {
+        at -= 1
+        if b[at] == '@' {
+            out.push(name[at + 1..right])
+            out.push("::")
+            right = at
+        }
+    }
+    out.push(name[1..right])
+    .Some(out)
+}
+
 /// The qualified name of an MSVC-decorated symbol.
 pub fn demangle_msvc(name: str) -> Option<str> {
     if name.starts_with("??_C@") { return .Some("`string'") }
     if !name.starts_with("?") { return .None }
+    if plain_qualified(name) is .Some(text) { return .Some(text.clone()) }
     let text: str = msvc_parse(name) catch { std.Malformed { .. } => return .None }
     .Some(text)
 }

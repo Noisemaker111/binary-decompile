@@ -13,21 +13,30 @@ class FVector  // size 0xc (12)
 
 $ binary-decompile decompile /usr/bin/bash readline
 $ binary-decompile decompile Game.exe --pdb Game.pdb UWorld::SpawnActor
+
+# Leave the name off for everything, as one file to search.
+$ binary-decompile struct Game.pdb > types.log
+$ binary-decompile symbols Game.pdb > symbols.log
+$ binary-decompile decompile Game.exe --pdb Game.pdb > code.c
 ```
 
 ## Commands
 
 | Command | What it prints |
 | --- | --- |
-| `symbols <bin\|pdb> [--pdb FILE] [--filter TEXT] [--limit N]` | RVA, size, kind and demangled name; the filter ignores case |
-| `struct <pdb> <TypeName>` | size and every member's byte offset, base classes included; enum values |
-| `decompile <bin> [--pdb FILE] <name\|0xRVA>...` | C from Ghidra's decompiler; `--type-depth N` (default 2) sets how far structs are expanded |
+| `symbols <bin\|pdb> [--pdb FILE] [--filter TEXT] [--limit N]` | RVA, size, kind, demangled name and the decorated name when it differs; no filter lists every symbol; the filter ignores case |
+| `struct <pdb> [TypeName]` | size and every member's byte offset, base classes included; enum values; no name prints every definition |
+| `decompile <bin> [--pdb FILE] [name\|0xRVA]...` | C from Ghidra's decompiler, every function when none is named; `--type-depth N` (default 2) sets how far structs are expanded |
 | `disasm <bin> [--pdb FILE] <name\|0xRVA> [--count N]` | instructions with call, global and string names |
 | `batch <bin> [--pdb FILE]` | one command per stdin line, one JSON reply per line |
 | `pcode` | p-code of `hexaddr hexbytes` stdin lines (what the SLEIGH check compares) |
 | `setup` | fetches Ghidra's decompiler and x86-64 specs |
 
-`--json` gives JSON from the single commands.
+`--json` gives JSON from the single commands, not the whole-file dumps.
+
+The dumps use every core. `decompile` with no name runs one decompiler process per core and writes
+functions in address order as they finish. A function it cannot decompile is named on stderr and in
+a comment where its code would be, the rest still print, and the exit status is non-zero.
 
 A PE binary needs `--pdb` for function names beyond its exports. A PDB that was not produced with
 that binary is refused. ELF names come from the symbol table and PLT.

@@ -94,12 +94,46 @@ pub fn symbol_rows(img: Image, hits: Vec<Hit>) -> Vec<SymbolRow> {
     out
 }
 
-pub fn symbols_text(rows: Vec<SymbolRow>) -> str {
-    let out: str = ""
-    for r in rows {
-        out.push("0x${hex_pad(r.rva, 8)}  ${pad("0x${hex(r.size)}", 7)}  ${pad(r.kind, 5)}  ${r.name}\n")
+priv fn push_padded_hex(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let digits: u64 = 1
+    let left: u64 = v >> 4
+    while left != 0 {
+        digits += 1
+        left = left >> 4
     }
-    out
+    for _ in digits..width {
+        out.push_byte('0')
+    }
+    let shift: u64 = digits * 4
+    while shift != 0 {
+        shift -= 4
+        let d: u8 = ((v >> shift.to_u32()) & 0xf).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+    }
+}
+
+/// `0x<rva>  <size>  <kind>  <name>`, then the decorated name when it differs.
+pub fn push_symbol(mut out: std.bytes.Bytes, rva: u64, size: u64, kind: str, name: str, raw: str) {
+    out.push_str("0x")
+    push_padded_hex(mut out, rva, 8)
+    out.push_str("  0x")
+    let start: u64 = out.len()
+    push_padded_hex(mut out, size, 1)
+    for _ in out.len() - start..5 {
+        out.push_byte(' ')
+    }
+    out.push_str("  ")
+    out.push_str(kind)
+    for _ in kind.len()..5 {
+        out.push_byte(' ')
+    }
+    out.push_str("  ")
+    out.push_str(name)
+    if raw.len() > 0 {
+        out.push_str("  ")
+        out.push_str(raw)
+    }
+    out.push_byte('\n')
 }
 
 priv fn kind_word(kind: u16) -> str {
@@ -107,11 +141,11 @@ priv fn kind_word(kind: u16) -> str {
 }
 
 /// The layout of the type `ti`.
-pub fn struct_row(mut d: Debug, pdb: [u8], ti: u32) -> StructRow fails { Fail } {
-    let l: Layout = d.types.layout(d.pdb, pdb, ti)?
+pub fn struct_row(mut t: Types, p: Pdb, pdb: [u8], ti: u32) -> StructRow fails { Fail } {
+    let l: Layout = t.layout(p, pdb, ti)?
     let row: StructRow = StructRow { name: l.name.clone(), kind: kind_word(l.kind), size: l.size, fields: [], values: [] }
     if l.kind == LF_ENUM {
-        for v in d.types.enumerators(d.pdb, pdb, l.ti)? {
+        for v in t.enumerators(p, pdb, l.ti)? {
             row.values.push(ValueRow { name: v.name.clone(), value: v.value.to_i64() })
         }
         return row
@@ -129,7 +163,7 @@ pub fn struct_row(mut d: Debug, pdb: [u8], ti: u32) -> StructRow fails { Fail } 
             kind = "vfptr"
             decl = "void** __vfptr"
         } else {
-            decl = d.types.decl(d.pdb, pdb, f.ti, f.name)?
+            decl = t.decl(p, pdb, f.ti, f.name)?
             if f.bits != 0 { decl.push(" : ${f.bits}") }
         }
         row.fields.push(FieldRow { offset: f.offset, size: f.size, bit: f.bit, bits: f.bits, kind, name: f.name.clone(), decl, from: f.from.clone() })

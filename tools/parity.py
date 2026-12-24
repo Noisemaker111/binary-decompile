@@ -61,11 +61,35 @@ def expected(lists, bits, cls):
     return sorted((n, off, *bits.get(ti, (0, 0))) for n, ti, off in members)
 
 
+def check_dump(args, classes, picked):
+    """The whole-PDB dump names every class LLVM sees defined, and prints each sampled one exactly
+    as asking for it by name does."""
+    done = subprocess.run([args.tool, "struct", args.pdb], capture_output=True, text=True, errors="replace")
+    if done.returncode != 0:
+        sys.exit(f"dump failed: {done.stderr[-2000:]}")
+    blocks = collections.defaultdict(list)
+    for block in done.stdout.split("\n\n"):
+        if block:
+            name = block.split("\n", 1)[0].split(" ", 1)[1].rsplit("  // size ", 1)[0]
+            blocks[name].append(block.rstrip("\n"))
+    defined = {c["name"] for c in classes.values() if not c.get("forward")}
+    missing = sorted(defined - set(blocks))
+    differ = []
+    for name in picked[:args.dump_sample]:
+        one = subprocess.run([args.tool, "struct", args.pdb, name], capture_output=True, text=True, errors="replace")
+        if one.stdout.rstrip("\n") != "\n\n// another definition with the same name\n".join(blocks[name]):
+            differ.append(name)
+    print(f"dump: {sum(map(len, blocks.values()))} definitions, {len(defined)} class names LLVM defines, "
+          f"{len(missing)} missing, {len(differ)} of {min(len(picked), args.dump_sample)} sampled differ")
+    return missing[:5] + differ[:5]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
     ap.add_argument("pdb")
     ap.add_argument("--sample", type=int, default=2000)
+    ap.add_argument("--dump-sample", type=int, default=200, help="classes compared between dump and lookup")
     ap.add_argument("--min-members", type=int, default=0, help="only classes declaring at least this many")
     ap.add_argument("--tool", default=shutil.which("binary-decompile"))
     ap.add_argument("--llvm", default=shutil.which("llvm-pdbutil") or shutil.which("llvm-pdbutil-18"))
@@ -117,7 +141,10 @@ def main():
     print(f"{len(picked)} classes, {compared} members compared, {len(bad)} differ")
     for name, why in bad[:20]:
         print(f"  {name}: {why}")
-    sys.exit(1 if bad else 0)
+    wrong = check_dump(args, classes, picked)
+    for name in wrong:
+        print(f"  dump: {name}")
+    sys.exit(1 if bad or wrong else 0)
 
 
 if __name__ == "__main__":

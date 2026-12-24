@@ -1,0 +1,461 @@
+namespace binary_decompile
+
+// Whole-file dumps: what `struct`, `symbols` and `decompile` print when nothing is named. Work is
+// split across every core and joined in order.
+
+struct Chunk {
+    blocks: Vec<str>
+    errors: Vec<str>
+}
+
+/// What one pass over the type stream learns, shared by every worker.
+struct Index {
+    offsets: Vec<u32>
+    /// Forward reference -> definition.
+    defs: Map<u32, u32>
+    /// Definitions in stream order.
+    udts: Vec<u32>
+}
+
+/// Splits `0..count` into a few ranges per core; returns the range starts and their length.
+priv fn ranges(count: u64) -> (Vec<u64>, u64) needs { std.tasks.Tasks } {
+    let step: u64 = count / (std.tasks.Tasks.width() * 4) + 1
+    let starts: Vec<u64> = []
+    let from: u64 = 0
+    while from < count {
+        starts.push(from)
+        from += step
+    }
+    (starts, step)
+}
+
+/// Forward references resolve to the last definition with the same decorated (else plain) name.
+priv fn index_types(t: Types, p: Pdb, data: [u8]) -> Index needs { std.tasks.Tasks } fails { Fail } {
+    let count: u64 = t.tpi.stretches()
+    let parts: (Vec<u64>, u64) = ranges(count)
+    let step: u64 = parts.1
+    let scans = std.tasks.par_map_dynamic(parts.0, 1) { at => try t.tpi.scan(p.msf, data, at, std.num.min(at + step, count)) }
+    let out: Index = Index { offsets: [], defs: Map.new(), udts: [] }
+    let by_name: Map<str, u32> = Map.new()
+    let forward: Vec<(u32, str)> = []
+    for result in scans {
+        let .Ok(scan) = result else {
+            fail Fail { what: "the PDB type stream has a damaged record" }
+        }
+        for o in scan.offsets {
+            out.offsets.push(o)
+        }
+        for entry in scan.udts {
+            let key: str = if entry.1.unique.len() > 0 { entry.1.unique.clone() } else { entry.1.name.clone() }
+            if entry.1.fwdref {
+                forward.push((entry.0, key))
+            } else {
+                out.udts.push(entry.0)
+                by_name.insert(key, entry.0)
+            }
+        }
+    }
+    for entry in forward {
+        out.defs.insert(entry.0, by_name.lookup(entry.1.clone()) ?? entry.0)
+    }
+    out
+}
+
+/// Renders the definitions `udts[from..to]` with a type reader of its own.
+priv fn struct_chunk(data: [u8], p: Pdb, index: Index, from: u64, to: u64) -> Chunk {
+    let out: Chunk = Chunk { blocks: [], errors: [] }
+    let opened: Result<Types, Fail> = try Types.open(p, data)
+    let .Ok(t) = opened else {
+        out.errors.push("the PDB type stream could not be opened on a worker thread")
+        return out
+    }
+    t.tpi.table = index.offsets.clone()
+    t.tpi.layouts_only = true
+    t.defs = index.defs.clone()
+    for i in from..to {
+        let ti: u32 = index.udts[i]
+        try {
+            out.blocks.push(struct_text(struct_row(mut t, p, data, ti)?))
+        } catch {
+            Fail { what } => out.errors.push("type 0x${hex(ti.to_u64())}: $what")
+        }
+    }
+    out
+}
+
+/// Every class, struct, union and enum the PDB defines, each as `struct <pdb> <name>` prints it.
+pub fn dump_types(data: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let d: Debug = Debug.open(data)?
+    let index: Index = index_types(d.types, d.pdb, data)?
+    let count: u64 = index.udts.len()
+    let parts: (Vec<u64>, u64) = ranges(count)
+    let step: u64 = parts.1
+    let chunks = std.tasks.par_map_dynamic(parts.0, 1) { at => struct_chunk(data, d.pdb, index, at, std.num.min(at + step, count)) }
+    let seen: Set<str> = Set.new()
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let failed: u64 = 0
+    for chunk in chunks {
+        for block in chunk.blocks {
+            if seen.insert(block.clone()) {
+                text.push_str(block)
+                text.push_byte('\n')
+            }
+        }
+        for message in chunk.errors {
+            std.sys.Stdio.eprintln(message)
+            failed += 1
+        }
+        if text.len() > 1048576 {
+            std.sys.Stdio.write_out(text.view_of())?
+            text.clear()
+        }
+    }
+    std.sys.Stdio.write_out(text.view_of())?
+    if failed > 0 {
+        fail Fail { what: "$failed type(s) could not be laid out (listed above)" }
+    }
+}
+
+priv struct Part {
+    hits: Vec<Hit>
+    errors: Vec<str>
+}
+
+/// Reads records `from..to` of one kind: publics, or procedure and data records.
+priv fn symbol_part(pdb: Pdb, data: [u8], img: Image, records: [u64], publics: bool, from: u64, to: u64) -> Part needs { Cxx } {
+    let out: Part = Part { hits: [], errors: [] }
+    for i in from..to {
+        try {
+            let found: Option<Hit> = if publics {
+                public_hit(pdb, img, records[i], "", "")?
+            } else {
+                record_hit(pdb, data, img.base, records[i], "")?
+            }
+            if found is .Some(h) {
+                out.hits.push(h.clone())
+            }
+        } catch {
+            Fail { what } => out.errors.push("symbol record at ${records[i]}: $what")
+        }
+    }
+    out
+}
+
+priv fn read_part(pdb: Pdb, data: [u8], img: Image, records: [u64], publics: bool, mut merge: Merge) needs { Cxx, std.tasks.Tasks } fails { Fail } {
+    let count: u64 = records.len()
+    let parts: (Vec<u64>, u64) = ranges(count)
+    let step: u64 = parts.1
+    let chunks = std.tasks.par_map_dynamic(parts.0, 1) { at => symbol_part(pdb, data, img, records, publics, at, std.num.min(at + step, count)) }
+    chunks.reverse()
+    while !chunks.is_empty() {
+        let part: Part = chunks.pop() catch { _ => break }
+        for message in part.errors {
+            fail Fail { what: message.clone() }
+        }
+        part.hits.reverse()
+        while !part.hits.is_empty() {
+            merge.add(part.hits.pop() catch { _ => break })
+        }
+    }
+}
+
+struct Named {
+    syms: Vec<NamedSym>
+    /// Demangled names, empty where the file's name is already plain.
+    shown: Vec<str>
+    errors: Vec<str>
+}
+
+priv fn demangled(s: NamedSym) -> str needs { Cxx } {
+    let name: str = demangle(s.name)
+    if name == s.name { "" } else { name }
+}
+
+priv fn elf_part(img: Image, data: [u8], t: SymTable, from: u64, to: u64) -> Named needs { Cxx } {
+    let out: Named = Named { syms: [], shown: [], errors: [] }
+    for i in from..to {
+        try {
+            if elf_symbol(img, data, t, i)? is .Some(s) {
+                out.shown.push(demangled(s))
+                out.syms.push(s.clone())
+            }
+        } catch {
+            Fail { what } => out.errors.push("symbol $i: $what")
+        }
+    }
+    out
+}
+
+priv fn elf_chunk(img: Image, syms: [NamedSym], shown: [str], order: [(u64, u64)], skip: [bool], from: u64, to: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in from..to {
+        let at: u64 = order[i].1
+        if skip[at] { continue }
+        let s: view NamedSym = syms[at]
+        let kind: str = symbol_kind(s)
+        if shown[at].len() > 0 {
+            push_symbol(mut out, rva_of(img, s.addr), s.size, kind, shown[at], s.name)
+        } else {
+            push_symbol(mut out, rva_of(img, s.addr), s.size, kind, s.name, "")
+        }
+    }
+    out
+}
+
+/// Every symbol of an ELF file, as `Program.load` would list them, read and demangled on every core.
+pub fn dump_elf(data: [u8]) needs { Cxx, std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let img: Image = Image.load(data)?
+    let syms: Vec<NamedSym> = []
+    let shown: Vec<str> = []
+    for t in elf_tables(data)? {
+        let count: u64 = t.count
+        let parts: (Vec<u64>, u64) = ranges(count)
+        let step: u64 = parts.1
+        let chunks = std.tasks.par_map_dynamic(parts.0, 1) { at => elf_part(img, data, t, at, std.num.min(at + step, count)) }
+        chunks.reverse()
+        while !chunks.is_empty() {
+            let part: Named = chunks.pop() catch { _ => break }
+            for message in part.errors {
+                fail Fail { what: message.clone() }
+            }
+            part.syms.reverse()
+            part.shown.reverse()
+            while !part.syms.is_empty() {
+                syms.push(part.syms.pop() catch { _ => break })
+                shown.push(part.shown.pop() catch { _ => break })
+            }
+        }
+    }
+    // Stubs are listed after the tables and never count as repeats of them.
+    let tabled: u64 = syms.len()
+    plt_stubs(img, data, mut syms)?
+    for i in tabled..syms.len() {
+        shown.push(demangled(syms[i]))
+    }
+    if syms.is_empty() { fail Fail { what: "the binary names no symbols" } }
+    let order: Vec<(u64, u64)> = address_order(syms)
+    let skip: Vec<bool> = repeats(syms, order, tabled)
+    let count: u64 = order.len()
+    let parts: (Vec<u64>, u64) = ranges(count)
+    let step: u64 = parts.1
+    let all: [NamedSym] = syms.view_of()
+    let names: [str] = shown.view_of()
+    let sorted: [(u64, u64)] = order.view_of()
+    let skipped: [bool] = skip.view_of()
+    let chunks = std.tasks.par_map_dynamic(parts.0, 1) { at => elf_chunk(img, all, names, sorted, skipped, at, std.num.min(at + step, count)) }
+    for text in chunks {
+        std.sys.Stdio.write_out(text.view_of())?
+    }
+}
+
+priv fn hit_chunk(img: Image, hits: [Hit], order: [(u64, u64)], from: u64, to: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in from..to {
+        let h: view Hit = hits[order[i].1]
+        push_symbol(mut out, rva_of(img, h.addr), h.size, h.kind, h.name, h.raw)
+    }
+    out
+}
+
+/// Every symbol of the PDB, unordered.
+priv fn pdb_symbols(mut p: Program, pdb: [u8]) -> Vec<Hit> needs { Cxx, std.tasks.Tasks } fails { Fail } {
+    let records: Records = record_offsets(p.dbg[0].pdb.symrec.view_of())?
+    let merge: Merge = Merge.start()
+    read_part(p.dbg[0].pdb, pdb, p.image, records.named, false, mut merge)?
+    read_part(p.dbg[0].pdb, pdb, p.image, records.publics, true, mut merge)?
+    std.mem.replace(mut merge.hits, [])
+}
+
+/// Every symbol, in address order.
+pub fn dump_symbols(mut p: Program, pdb: [u8]) needs { Cxx, std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let hits: Vec<Hit> = pdb_symbols(mut p, pdb)?
+    if hits.is_empty() { fail Fail { what: "the PDB names no symbols" } }
+    size_data(mut p, pdb, mut hits)?
+    let order: Vec<(u64, u64)> = []
+    for i in 0..hits.len() {
+        order.push((hits[i].addr, i))
+    }
+    order.sort()
+    let count: u64 = order.len()
+    let parts: (Vec<u64>, u64) = ranges(count)
+    let step: u64 = parts.1
+    let all: [Hit] = hits.view_of()
+    let sorted: [(u64, u64)] = order.view_of()
+    let chunks = std.tasks.par_map_dynamic(parts.0, 1) { at => hit_chunk(p.image, all, sorted, at, std.num.min(at + step, count)) }
+    for text in chunks {
+        std.sys.Stdio.write_out(text.view_of())?
+    }
+}
+
+// ---- Every function ----
+
+/// Functions handed to a worker at a time.
+const BATCH: u64 = 16
+
+/// The start of every function the files name, in address order, each once.
+pub fn every_function(mut p: Program, pdb: [u8]) -> Vec<u64> needs { Cxx, std.tasks.Tasks } fails { Fail } {
+    let found: Vec<u64> = []
+    if !p.dbg.is_empty() {
+        for h in pdb_symbols(mut p, pdb)? {
+            if h.kind == "func" { found.push(h.addr) }
+        }
+    }
+    for s in p.syms {
+        if s.func { found.push(s.addr) }
+    }
+    found.sort()
+    let out: Vec<u64> = []
+    for addr in found {
+        if !out.is_empty() && out[out.len() - 1] == addr { continue }
+        // Imports and absolute symbols have no code in this file.
+        if p.image.section_of(addr) is .Some(i) && p.image.sections[i].exec {
+            out.push(addr)
+        }
+    }
+    out
+}
+
+/// The C of one batch, in order, and why any function of it is missing.
+struct Done {
+    batch: u64
+    text: str
+    errors: Vec<str>
+}
+
+/// Takes batches until none are left, with one decompiler process that is replaced after a failure.
+priv fn decompile_worker(bin: [u8], pdb: [u8], kit: Kit, depth: u32, addrs: [u64], next: std.sync.Atomic<u64>, out: std.sync.Channel<Done>) needs { Cxx, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    let p: Program = Program.load(bin, pdb)?
+    let s: Session = Session.open(kit, depth)?
+    loop {
+        let batch: u64 = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        let from: u64 = batch * BATCH
+        if from >= addrs.len() { break }
+        let done: Done = Done { batch, text: "", errors: [] }
+        let at: u64 = from
+        let to: u64 = std.num.min(from + BATCH, addrs.len())
+        while at < to {
+            at = decompile_run(mut p, mut s, bin, pdb, kit, addrs, at, to, mut done)?
+        }
+        if out.send(move done).is_err() {
+            fail Fail { what: "the writer stopped early" }
+        }
+    }
+}
+
+/// Runs a worker and reports why it stopped early, so the writer never waits for it.
+priv fn decompile_thread(bin: [u8], pdb: [u8], kit: Kit, depth: u32, addrs: [u64], next: std.sync.Atomic<u64>, out: std.sync.Channel<Done>) needs { Cxx, std.sys.Fs, std.sys.Process } {
+    let why: str = ""
+    try {
+        decompile_worker(bin, pdb, kit, depth, addrs, next, out)?
+    } catch {
+        Fail { what } => why = what.clone()
+        std.sys.IoError { kind, path } => why = "I/O error ($kind) $path"
+        std.Malformed { at } => why = "malformed data from the decompiler (byte $at)"
+        _ => why = "cannot unpack x86-64.sla"
+    }
+    // Only a writer that is already gone refuses this.
+    let _ = out.send(Done { batch: std.u64.MAX, text: "", errors: [why] })
+}
+
+/// Decompiles from `addrs[from]` with one process until `to` or a failure; returns where to resume.
+priv fn decompile_run(mut p: Program, mut s: Session, bin: [u8], pdb: [u8], kit: Kit, addrs: [u64], from: u64, to: u64, mut done: Done) -> u64 needs { Cxx, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed } {
+    let n: Native = Native.start(kit, mut s, mut p, bin, pdb)?
+    errdefer n.stop()
+    let at: u64 = from
+    while at < to {
+        let addr: u64 = addrs[at]
+        at += 1
+        try {
+            if at - 1 > from { n.flush(mut s, mut p, bin, pdb)? }
+            let .Some(f) = p.func_containing(pdb, addr)? else {
+                fail Fail { what: "no record of a function here" }
+            }
+            let got: Decompiled = n.decompile(mut s, mut p, bin, pdb, addr)?
+            done.text.push(code_text(code_row(mut p, pdb, f, got)?))
+            done.text.push("\n")
+        } catch {
+            Fail { what } => {
+                push_failure(mut done, rva_of(p.image, addr), what)
+                break
+            }
+            std.sys.IoError { kind, path } => {
+                push_failure(mut done, rva_of(p.image, addr), "I/O error ($kind) $path")
+                break
+            }
+            std.Malformed { at: byte } => {
+                push_failure(mut done, rva_of(p.image, addr), "the decompiler sent malformed data (byte $byte)")
+                break
+            }
+        }
+    }
+    n.stop()
+    at
+}
+
+/// A function that could not be decompiled says so where its code would be, and on stderr.
+priv fn push_failure(mut done: Done, rva: u64, what: str) {
+    let line: str = "function at rva 0x${hex(rva)} was not decompiled: $what"
+    done.text.push("// $line\n\n")
+    done.errors.push(line)
+}
+
+/// Every function's C in address order, written as soon as everything before it is.
+pub fn dump_code(bin: [u8], pdb: [u8], depth: u32) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    let kit: Kit = Kit.locate()?
+    let addrs: Vec<u64> = []
+    {
+        let p: Program = Program.load(bin, pdb)?
+        addrs = every_function(mut p, pdb)?
+    }
+    if addrs.is_empty() { fail Fail { what: "nothing names a function in this binary" } }
+    let batches: u64 = (addrs.len() + BATCH - 1) / BATCH
+    let workers: u64 = std.num.min(std.tasks.Tasks.width(), batches)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let out: std.sync.Channel<Done> = std.sync.Channel.new(0)
+    let all: [u64] = addrs.view_of()
+    let failed: u64 = 0
+    let stopped: str = ""
+    let ids: Vec<u64> = []
+    for i in 0..workers {
+        ids.push(i)
+    }
+    scope {
+        let decompiled = fork { std.tasks.par_for(ids) { _ => decompile_thread(bin, pdb, kit, depth, all, next, out) } }
+        let waiting: Map<u64, str> = Map.new()
+        let due: u64 = 0
+        let ended: u64 = 0
+        while due < batches && ended < workers {
+            let done: Done = out.recv() catch { _ => break }
+            if done.batch == std.u64.MAX {
+                ended += 1
+                if done.errors[0].len() > 0 { stopped = done.errors[0].clone() }
+                continue
+            }
+            for message in done.errors {
+                std.sys.Stdio.eprintln(message)
+                failed += 1
+            }
+            waiting.insert(done.batch, done.text.clone())
+            while waiting.remove(due) is .Some(text) {
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        // Nobody is reading: let the workers run out of batches.
+                        stopped = "I/O error ($kind) $path"
+                        next.store(batches, std.sync.Ordering.Relaxed)
+                    }
+                }
+                due += 1
+            }
+            if stopped.len() > 0 { break }
+        }
+        std.tasks.Task.join_ok(move decompiled)
+    }
+    std.sync.Channel.release(move out)
+    if stopped.len() > 0 { fail Fail { what: "the dump is incomplete: $stopped" } }
+    std.sys.Stdio.eprintln("${addrs.len() - failed} of ${addrs.len()} functions decompiled")
+    if failed > 0 {
+        fail Fail { what: "$failed function(s) could not be decompiled (listed above and in place in the output)" }
+    }
+}

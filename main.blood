@@ -3,8 +3,8 @@ namespace binary_decompile
 const USAGE: str = """
 usage:
   binary-decompile symbols <bin|pdb> [--pdb FILE] [--filter TEXT] [--limit N] [--json]
-  binary-decompile struct <pdb> <TypeName> [--json]
-  binary-decompile decompile <bin> [--pdb FILE] <symbol|0xRVA>... [--type-depth N] [--json]
+  binary-decompile struct <pdb> [TypeName] [--json]        (no name: every type)
+  binary-decompile decompile <bin> [--pdb FILE] [symbol|0xRVA]... [--type-depth N] [--json]  (no name: every function)
   binary-decompile disasm <bin> [--pdb FILE] <symbol|0xRVA> [--count N] [--json]
   binary-decompile batch <bin> [--pdb FILE]      (one command per stdin line, one JSON reply per line)
   binary-decompile pcode                         (p-code of `hexaddr hexbytes` stdin lines)
@@ -82,19 +82,35 @@ priv fn is_pdb(data: [u8]) -> bool {
     data.len() >= magic.len() && data[0..magic.len()] == magic
 }
 
-priv fn symbols(o: Opts, data: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+priv fn is_elf(data: [u8]) -> bool {
+    data.len() > 4 && data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F'
+}
+
+priv fn symbols(o: Opts, data: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
     let only_pdb: bool = is_pdb(data)
+    let everything: bool = o.filter.len() == 0 && o.limit == 0 && !o.json
+    if everything && pdb.len() == 0 && is_elf(data) {
+        dump_elf(data)?
+        return
+    }
     let p: Program = if only_pdb { Program.pdb_only(data)? } else { Program.load(data, pdb)? }
     let debug: [u8] = if only_pdb { data } else { pdb }
+    if everything && !p.dbg.is_empty() {
+        dump_symbols(mut p, debug)?
+        return
+    }
     let hits: Vec<Hit> = p.search(debug, o.filter, o.limit)?
     if hits.is_empty() {
         fail Fail { what: "no symbol name contains `${o.filter}`" }
     }
-    let rows: Vec<SymbolRow> = symbol_rows(p.image, hits)
     if o.json {
-        print("${std.json.encode(rows)}\n")?
+        print("${std.json.encode(symbol_rows(p.image, hits))}\n")?
     } else {
-        print(symbols_text(rows))?
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        for h in hits {
+            push_symbol(mut text, rva_of(p.image, h.addr), h.size, h.kind, h.name, h.raw)
+        }
+        std.sys.Stdio.write_out(text.view_of())?
     }
 }
 
@@ -112,7 +128,7 @@ pub fn struct_rows_of(mut d: Debug, pdb: [u8], name: str) -> Vec<StructRow> fail
     let out: Vec<StructRow> = []
     let seen: Set<str> = Set.new()
     for ti in found {
-        let row: StructRow = struct_row(mut d, pdb, ti)?
+        let row: StructRow = struct_row(mut d.types, d.pdb, pdb, ti)?
         if seen.insert(std.json.encode(row)) {
             out.push(move row)
         }
@@ -120,9 +136,14 @@ pub fn struct_rows_of(mut d: Debug, pdb: [u8], name: str) -> Vec<StructRow> fail
     out
 }
 
-priv fn structure(o: Opts, data: [u8]) needs { std.sys.Stdio } fails { Fail, std.sys.IoError } {
-    if o.args.len() != 2 { fail Fail { what: "struct needs a PDB and one type name\n$USAGE" } }
+priv fn structure(o: Opts, data: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    if o.args.len() > 2 { fail Fail { what: "struct takes a PDB and at most one type name\n$USAGE" } }
     if !is_pdb(data) { fail Fail { what: "struct reads a PDB; ${o.args[0]} is not one" } }
+    if o.args.len() == 1 {
+        if o.json { fail Fail { what: "--json needs a type name; the whole-PDB dump is text" } }
+        dump_types(data)?
+        return
+    }
     let d: Debug = Debug.open(data)?
     let rows: Vec<StructRow> = struct_rows_of(mut d, data, o.args[1])?
     if o.json {
@@ -135,7 +156,7 @@ priv fn structure(o: Opts, data: [u8]) needs { std.sys.Stdio } fails { Fail, std
     }
 }
 
-priv fn code_row(mut p: Program, pdb: [u8], f: Func, done: Decompiled) -> CodeRow fails { Fail } {
+pub fn code_row(mut p: Program, pdb: [u8], f: Func, done: Decompiled) -> CodeRow fails { Fail } {
     let signature: str = signature_text(mut p, pdb, f)?
     CodeRow { name: f.name.clone(), rva: rva_of(p.image, f.addr), size: f.size, signature, code: done.code.clone(), warnings: done.warnings.clone() }
 }
@@ -163,8 +184,12 @@ priv fn decompile_all(o: Opts, mut n: Native, mut s: Session, mut p: Program, bi
     }
 }
 
-priv fn decompile(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
-    if o.args.len() < 2 { fail Fail { what: "decompile needs a binary and at least one symbol or RVA\n$USAGE" } }
+priv fn decompile(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.args.len() == 1 {
+        if o.json { fail Fail { what: "--json needs a symbol or RVA; the whole-binary dump is C text" } }
+        dump_code(bin, pdb, o.depth)?
+        return
+    }
     let kit: Kit = Kit.locate()?
     let p: Program = Program.load(bin, pdb)?
     let s: Session = Session.open(kit, o.depth)?
@@ -194,7 +219,7 @@ priv fn disasm(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sy
     }
 }
 
-priv fn run(o: Opts) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+priv fn run(o: Opts) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
     if o.command == "help" || o.command == "--help" || o.command == "-h" {
         print("$USAGE\n")?
         return
@@ -231,7 +256,7 @@ priv fn run(o: Opts) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sy
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    provide { Cxx } {
+    provide { Cxx, std.tasks.PoolTasks } {
         try {
             run(parse_opts(std.os.args())?)?
             0

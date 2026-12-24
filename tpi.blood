@@ -44,6 +44,10 @@ pub struct Tpi {
     hash_len: u64
     anchors: Vec<Anchor>
     cache: Map<u32, u64>
+    /// Every record's offset, by type index from `begin`; empty unless a whole-stream pass filled it.
+    table: Vec<u32>
+    /// Set by readers that only want data layouts: method lists are not followed.
+    layouts_only: bool
     /// Lazily built from the hash stream: type indices grouped by bucket.
     bucket_start: Vec<u32>
     bucket_items: Vec<u32>
@@ -73,14 +77,18 @@ pub fn Tpi.open(msf: Msf, data: [u8], stream: u64) -> Tpi fails { Fail } {
     if anchors.is_empty() {
         anchors.push(Anchor { ti: begin, off: 0 })
     }
-    Tpi { stream, begin, end, records, header, buckets, hash_stream, hash_off, hash_len, anchors, cache: Map.new(), bucket_start: [], bucket_items: [] }
+    Tpi { stream, begin, end, records, header, buckets, hash_stream, hash_off, hash_len, anchors, cache: Map.new(), table: [], layouts_only: false, bucket_start: [], bucket_items: [] }
 }
 
 priv fn locate(mut t: Tpi, msf: Msf, data: [u8], ti: u32) -> u64 fails { Fail } {
-    if t.cache.lookup(ti) is .Some(at) { return at }
     if ti < t.begin || ti >= t.end {
         fail Fail { what: "PDB type index 0x${hex(ti.to_u64())} is out of range" }
     }
+    if !t.table.is_empty() {
+        let i: u64 = (ti - t.begin).to_u64()
+        if i < t.table.len() { return t.table[i].to_u64() }
+    }
+    if t.cache.lookup(ti) is .Some(at) { return at }
     let lo: u64 = 0
     let hi: u64 = t.anchors.len()
     while lo < hi {
@@ -165,11 +173,17 @@ pub fn Tpi.named(mut t: Tpi, msf: Msf, data: [u8], name: str) -> Vec<u32> fails 
     out
 }
 
-/// Every class, struct, union and enum record with its type index, read in one pass (a stretch
-/// between two offset anchors at a time).
-pub fn Tpi.udts(t: Tpi, msf: Msf, data: [u8]) -> Vec<(u32, Udt)> fails { Fail } {
-    let out: Vec<(u32, Udt)> = []
-    for i in 0..t.anchors.len() {
+/// The class, struct, union and enum records of one stretch of the stream.
+pub struct Scan {
+    udts: Vec<(u32, Udt)>
+    /// Every record's offset, in order.
+    offsets: Vec<u32>
+}
+
+/// Reads the records between offset anchors `from` and `to`, a stretch at a time.
+pub fn Tpi.scan(t: Tpi, msf: Msf, data: [u8], from: u64, to: u64) -> Scan fails { Fail } {
+    let out: Scan = Scan { udts: [], offsets: [] }
+    for i in from..to {
         let a: Anchor = t.anchors[i]
         let stop: u64 = if i + 1 < t.anchors.len() { t.anchors[i + 1].off } else { t.records }
         let block: Vec<u8> = msf.slice(data, t.stream, t.header + a.off, stop - a.off)?
@@ -181,15 +195,20 @@ pub fn Tpi.udts(t: Tpi, msf: Msf, data: [u8]) -> Vec<(u32, Udt)> fails { Fail } 
                 fail Fail { what: "PDB type record 0x${hex(ti.to_u64())} is truncated" }
             }
             let kind: u16 = read_u16(block, at + 2)?
+            out.offsets.push((a.off + at).to_u32())
             if is_udt(kind) {
                 let body: Vec<u8> = block.slice(at + 4, at + 2 + len)
-                out.push((ti, Udt.parse(Rec { kind, data: body })?))
+                out.udts.push((ti, Udt.parse(Rec { kind, data: body })?))
             }
             at += len + 2
             ti += 1
         }
     }
     out
+}
+
+pub fn Tpi.stretches(t: Tpi) -> u64 {
+    t.anchors.len()
 }
 
 // ---- Record pieces ----
@@ -346,7 +365,7 @@ pub fn Tpi.members(mut t: Tpi, msf: Msf, data: [u8], ti: u32) -> Vec<Member> fai
                 let _ = take_u16(d, mut c)?
                 let list: u32 = take_u32(d, mut c)?
                 let name: str = take_name(d, mut c)?
-                method_slots(mut t, msf, data, list, name, mut out)?
+                if !t.layouts_only { method_slots(mut t, msf, data, list, name, mut out)? }
             } else if leaf == 0x1511 {
                 let attr: u16 = take_u16(d, mut c)?
                 let ty: u32 = take_u32(d, mut c)?

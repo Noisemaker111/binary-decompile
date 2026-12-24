@@ -68,7 +68,7 @@ priv fn squeeze(s: str) -> str {
 /// Reads every class once, for the names the hash table cannot answer.
 priv fn index_names(mut t: Types, p: Pdb, data: [u8]) fails { Fail } {
     if !t.names.is_empty() { return }
-    for entry in t.tpi.udts(p.msf, data)? {
+    for entry in t.tpi.scan(p.msf, data, 0, t.tpi.stretches())?.udts {
         let ti: u32 = entry.0
         if entry.1.fwdref { continue }
         let key: str = squeeze(entry.1.name)

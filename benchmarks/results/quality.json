@@ -1,0 +1,8 @@
+{
+ "note": "lines and WARNING comments in the C of every function (game server: the same 2,000 sampled functions). before = commit 8d02b2b; java = Ghidra 12.2 after auto-analysis. Java could not analyze the game server.",
+ "bash": {"before": [147957, 3164], "now": [92021, 1244], "java": [96863, 1456]},
+ "SQLite": {"before": [94321, 1742], "now": [72702, 431], "java": [75391, 482]},
+ "glibc": {"before": [241822, 3569], "now": [103719, 1515], "java": [110322, 1666]},
+ "PhysX DLL + PDB": {"before": [284986, 423], "now": [279834, 216], "java": [277088, 791]},
+ "game server sample + PDB": {"before": [127093, 553], "now": [119735, 443]}
+}

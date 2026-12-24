@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Times binary-decompile against Java Ghidra headless, GNU binutils and llvm-pdbutil on the same inputs.
 
-Two sections that never share a comparison: `bulk` has both tools produce the whole set (every
-type, every symbol, the C of every function) and counts what each wrote; `targeted` times one
+`rounds` decompiles a whole program with both tools in short resumable steps. `bulk` has both tools produce the whole set (every
+type, every symbol) and counts what each wrote; `targeted` times one
 question, where the other tool may only be able to answer by dumping everything.
 
     python3 -I benchmarks/bench.py --tool PATH --ghidra GHIDRA_DIR --pe GAME.exe --pdb GAME.pdb \\
@@ -578,16 +578,20 @@ def decompile_rounds(args):
         with open(rvas, "w") as f:
             f.write("".join(r + "\n" for r in listed))
         shutil.rmtree(project, ignore_errors=True)
-        os.makedirs(project)
-        add("warm java import", stream([headless, project, "p", "-import", binary, *post], log("java.c"), fifo))
+        if args.project:
+            # An analysis made earlier; its import is then not timed here.
+            shutil.copytree(args.project, project)
+            stream([headless, project, "p", "-process", name, "-noanalysis", "-readOnly", *post], log("java.c"), fifo)
+        else:
+            os.makedirs(project)
+            add("warm java import", stream([headless, project, "p", "-import", binary, *post], log("java.c"), fifo))
         funcs = functions(args.tool, binary, extra)
         by_size = sorted((int(r, 16) for r in listed), key=lambda r: (funcs[r]["size"], r))
         at = by_size[int(0.9 * (len(by_size) - 1))]
         state["p90"] = {"rva": at, "size": funcs[at]["size"], "name": funcs[at]["name"]}
         state["functions_asked"] = len(listed)
 
-    def both(cache, i):
-        for who in (["ours", "java"] if i % 2 == 0 else ["java", "ours"]):
+    def turn(cache, who):
             if cache == "cold":
                 evict([args.tool, kit, binary, pdb] if who == "ours"
                       else [*java, project, os.path.expanduser("~/.config/ghidra"), binary, pdb])
@@ -608,20 +612,24 @@ def decompile_rounds(args):
 
     rounds = [("import", first)]
     rounds += [(f"one {i}", lambda i=i: one(i)) for i in range(args.cold_runs)]
-    rounds += [(f"{c} {i}", lambda c=c, i=i: both(c, i)) for c in ("warm", "cold") for i in range(args.cold_runs)]
-    started = time.perf_counter()
+    # Each step is one run of one tool; the order within a pair flips every round.
+    rounds += [(f"{c}-{w} {i}", lambda c=c, w=w: turn(c, w)) for c in ("warm", "cold")
+               for i in range(args.cold_runs) for w in (("ours", "java") if i % 2 == 0 else ("java", "ours"))]
+    started, ran = time.perf_counter(), False
     for label, step in rounds:
         if label in state["done"]:
             continue
         kind = label.split()[0]
         expected = state["seconds"].get(kind, 60)
-        if time.perf_counter() - started + 1.2 * expected > args.budget:
+        # Always at least one step per run, or a slow one would never start.
+        if ran and time.perf_counter() - started + 1.2 * expected > args.budget:
             break
         print(f"{name}: {label}", file=sys.stderr, flush=True)
         at = time.perf_counter()
         step()
         state["seconds"][kind] = time.perf_counter() - at
         state["done"].append(label)
+        ran = True
         with open(state_path, "w") as f:
             json.dump(state, f)
         write_rounds(args, state, work, binary, pdb, header)
@@ -704,6 +712,7 @@ def main():
     ap.add_argument("--symtab", help="ELF with a full symbol table, for the whole symbol dump")
     ap.add_argument("--runs-bulk", type=int, default=10)
     ap.add_argument("--work", help="rounds: folder that keeps the Java project and the samples so far")
+    ap.add_argument("--project", help="rounds: a Java Ghidra project that already holds the analyzed binary")
     ap.add_argument("--budget", type=float, default=280, help="rounds: stop before this many seconds")
     ap.add_argument("elf", nargs="*")
     args = ap.parse_args()

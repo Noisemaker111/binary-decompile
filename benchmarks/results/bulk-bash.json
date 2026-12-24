@@ -1,0 +1,137 @@
+{
+ "binary": "bash",
+ "functions_asked": 1898,
+ "p90": {
+  "rva": 1024528,
+  "size": 626,
+  "name": "rl_on_new_line_with_prompt"
+ },
+ "commit": "012c50090ae3faf005c250bedb248d9a7fd93f16",
+ "captured_at": "2026-12-24T22:51:28Z",
+ "command": "python3 -I benchmarks/bench.py --section rounds bash",
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) CPU E3-1270 v6 @ 3.80GHz",
+  "ram_gb": 62,
+  "kernel": "6.8.0-155-generic",
+  "load": [
+   11.43505859375,
+   10.1162109375,
+   12.08447265625
+  ]
+ },
+ "inputs": [
+  {
+   "name": "binary-decompile",
+   "sha256": "fa5fd45d754d4b7dc9be75ea9e6bd916aad6bfaa9dcc02301c3d6b4bbf8df0ea"
+  },
+  {
+   "name": "bash",
+   "sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1"
+  }
+ ],
+ "output": {
+  "binary-decompile": {
+   "lines": 92021,
+   "bytes": 2537225,
+   "warnings": 1244
+  },
+  "java": {
+   "lines": 96863,
+   "bytes": 2496833,
+   "warnings": 1456
+  }
+ },
+ "functions_written": {
+  "binary-decompile": 1898,
+  "java": 1898
+ },
+ "java_unnamed_functions": 0,
+ "cold_input_still_cached": {
+  "ours": 0.0,
+  "java": 0.0
+ },
+ "one": {
+  "ours": {
+   "n": 3,
+   "median_s": 0.1469141209963709,
+   "p95_s": 0.17102650494780391,
+   "first_output_median_s": 0.1469141209963709,
+   "peak_mb": 26.0,
+   "cpu_s": 0.1,
+   "samples_s": [
+    0.1347,
+    0.1469,
+    0.171
+   ]
+  },
+  "java": {
+   "n": 3,
+   "median_s": 14.721740626031533,
+   "p95_s": 15.894303967012092,
+   "first_output_median_s": 14.721740626031533,
+   "peak_mb": 365.7578125,
+   "cpu_s": 15.610000000000001,
+   "samples_s": [
+    11.5068,
+    14.7217,
+    15.8943
+   ]
+  }
+ },
+ "warm": {
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 22.484343652031384,
+   "p95_s": 34.05865388805978,
+   "first_output_median_s": 0.11857203301042318,
+   "peak_mb": 300.310546875,
+   "cpu_s": 68.84,
+   "samples_s": [
+    19.8897,
+    22.4843,
+    34.0587
+   ]
+  },
+  "java analyzed": {
+   "n": 3,
+   "median_s": 33.01299640000798,
+   "p95_s": 37.661575325997546,
+   "first_output_median_s": 8.691571688046679,
+   "peak_mb": 973.6015625,
+   "cpu_s": 101.96,
+   "samples_s": [
+    30.1092,
+    33.013,
+    37.6616
+   ]
+  }
+ },
+ "cold": {
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 18.40755324193742,
+   "p95_s": 19.39919433905743,
+   "first_output_median_s": 0.14180065994150937,
+   "peak_mb": 300.3369140625,
+   "cpu_s": 66.37,
+   "samples_s": [
+    18.3292,
+    18.4076,
+    19.3992
+   ]
+  },
+  "java analyzed": {
+   "n": 3,
+   "median_s": 40.116572595899925,
+   "p95_s": 49.592390093021095,
+   "first_output_median_s": 11.152191182947718,
+   "peak_mb": 971.8935546875,
+   "cpu_s": 105.89,
+   "samples_s": [
+    33.6759,
+    40.1166,
+    49.5924
+   ]
+  }
+ }
+}

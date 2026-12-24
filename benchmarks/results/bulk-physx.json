@@ -1,0 +1,152 @@
+{
+ "binary": "PhysX3Common_x64.dll",
+ "functions_asked": 2463,
+ "p90": {
+  "rva": 1089232,
+  "size": 1714,
+  "name": "RayRTreeCallback<0,1>::processResults"
+ },
+ "commit": "012c50090ae3faf005c250bedb248d9a7fd93f16",
+ "captured_at": "2026-12-24T22:42:48Z",
+ "command": "python3 -I benchmarks/bench.py --section rounds PhysX3Common_x64.dll",
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) CPU E3-1270 v6 @ 3.80GHz",
+  "ram_gb": 62,
+  "kernel": "6.8.0-155-generic",
+  "load": [
+   19.36572265625,
+   15.751953125,
+   14.58349609375
+  ]
+ },
+ "inputs": [
+  {
+   "name": "binary-decompile",
+   "sha256": "fa5fd45d754d4b7dc9be75ea9e6bd916aad6bfaa9dcc02301c3d6b4bbf8df0ea"
+  },
+  {
+   "name": "PhysX3Common_x64.dll",
+   "sha256": "24a1cfb925fb34ae8aea1d8ed38914f15a695d94ba456b313322bd9a64be3319"
+  },
+  {
+   "name": "PhysX3Common_x64.pdb",
+   "sha256": "b9d8722e2092f90b41bcb34750e014f81bac770c4fee91fdc6c567d0165da230"
+  }
+ ],
+ "output": {
+  "binary-decompile": {
+   "lines": 279834,
+   "bytes": 11677443,
+   "warnings": 216
+  },
+  "java": {
+   "lines": 277088,
+   "bytes": 11235222,
+   "warnings": 791
+  }
+ },
+ "functions_written": {
+  "binary-decompile": 2463,
+  "java": 2463
+ },
+ "java_unnamed_functions": 626,
+ "cold_input_still_cached": {
+  "ours": 0.0,
+  "java": 0.0
+ },
+ "warm": {
+  "java import": {
+   "n": 1,
+   "median_s": 187.71827604807913,
+   "p95_s": 187.71827604807913,
+   "first_output_median_s": 125.2033971210476,
+   "peak_mb": 1342.775390625,
+   "cpu_s": 381.97,
+   "samples_s": [
+    187.7183
+   ]
+  },
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 44.61991278792266,
+   "p95_s": 52.39624005800579,
+   "first_output_median_s": 0.14100705599412322,
+   "peak_mb": 351.40234375,
+   "cpu_s": 139.04,
+   "samples_s": [
+    43.5165,
+    44.6199,
+    52.3962
+   ]
+  },
+  "java analyzed": {
+   "n": 3,
+   "median_s": 65.57794792007189,
+   "p95_s": 119.95328673697077,
+   "first_output_median_s": 12.800052888109349,
+   "peak_mb": 1012.3310546875,
+   "cpu_s": 186.9,
+   "samples_s": [
+    57.7441,
+    65.5779,
+    119.9533
+   ]
+  }
+ },
+ "one": {
+  "ours": {
+   "n": 3,
+   "median_s": 0.11336484004277736,
+   "p95_s": 0.1343366870423779,
+   "first_output_median_s": 0.11336484004277736,
+   "peak_mb": 28.625,
+   "cpu_s": 0.1,
+   "samples_s": [
+    0.1131,
+    0.1134,
+    0.1343
+   ]
+  },
+  "java": {
+   "n": 3,
+   "median_s": 8.910506165004335,
+   "p95_s": 9.997240836033598,
+   "first_output_median_s": 8.910506165004335,
+   "peak_mb": 499.796875,
+   "cpu_s": 15.030000000000001,
+   "samples_s": [
+    8.432,
+    8.9105,
+    9.9972
+   ]
+  }
+ },
+ "cold": {
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 71.9345356230624,
+   "p95_s": 79.25998848699965,
+   "first_output_median_s": 0.16879283904563636,
+   "peak_mb": 349.6962890625,
+   "cpu_s": 137.75,
+   "samples_s": [
+    37.597,
+    71.9345,
+    79.26
+   ]
+  },
+  "java analyzed": {
+   "n": 3,
+   "median_s": 103.73236891394481,
+   "p95_s": 105.4005144740222,
+   "first_output_median_s": 11.785288961953484,
+   "peak_mb": 1024.1123046875,
+   "cpu_s": 188.35000000000002,
+   "samples_s": [
+    76.6054,
+    103.7324,
+    105.4005
+   ]
+  }
+ }
+}

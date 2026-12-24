@@ -10,10 +10,14 @@ pub struct Types {
     tpi: Tpi
     /// Forward reference -> definition.
     defs: Map<u32, u32>
+    /// Definitions by name without spaces, built when first needed: the latest one, and for each
+    /// the one before it with the same name.
+    names: Map<str, u32>
+    earlier: Map<u32, u32>
 }
 
 pub fn Types.open(p: Pdb, data: [u8]) -> Types fails { Fail } {
-    Types { tpi: Tpi.open(p.msf, data, 2)?, defs: Map.new() }
+    Types { tpi: Tpi.open(p.msf, data, 2)?, defs: Map.new(), names: Map.new(), earlier: Map.new() }
 }
 
 pub fn Types.record(mut t: Types, p: Pdb, data: [u8], ti: u32) -> Rec fails { Fail } {
@@ -61,6 +65,20 @@ priv fn squeeze(s: str) -> str {
     s.replace(" ", "")
 }
 
+/// Reads every class once, for the names the hash table cannot answer.
+priv fn index_names(mut t: Types, p: Pdb, data: [u8]) fails { Fail } {
+    if !t.names.is_empty() { return }
+    for entry in t.tpi.udts(p.msf, data)? {
+        let ti: u32 = entry.0
+        if entry.1.fwdref { continue }
+        let key: str = squeeze(entry.1.name)
+        if t.names.lookup(key.clone()) is .Some(before) {
+            t.earlier.insert(ti, before)
+        }
+        t.names.insert(move key, ti)
+    }
+}
+
 /// Definitions of the class, struct, union or enum spelled `name`.
 pub fn Types.find(mut t: Types, p: Pdb, data: [u8], name: str) -> Vec<u32> fails { Fail } {
     let out: Vec<u32> = []
@@ -74,32 +92,24 @@ pub fn Types.find(mut t: Types, p: Pdb, data: [u8], name: str) -> Vec<u32> fails
     }
     if !out.is_empty() { return out }
     // Spacing differs between compilers (`A<B,C> >` and `A<B, C>>`), and function-local types are
-    // hashed by their decorated names: compare every record.
-    let want: str = squeeze(name)
-    for ti in t.tpi.begin..t.tpi.end {
-        let r: Rec = t.record(p, data, ti)?
-        if !is_udt(r.kind) { continue }
-        let u: Udt = Udt.parse(r)?
-        if !u.fwdref && squeeze(u.name) == want {
-            out.push(ti)
-        }
+    // hashed by their decorated names: compare every name.
+    index_names(mut t, p, data)?
+    let found: Option<u32> = t.names.lookup(squeeze(name))
+    while found is .Some(ti) {
+        out.push(ti)
+        found = t.earlier.lookup(ti)
     }
     out
 }
 
 /// Up to `limit` defined type names containing `text`, for "did you mean".
 pub fn Types.similar(mut t: Types, p: Pdb, data: [u8], text: str, limit: u64) -> Vec<str> fails { Fail } {
+    index_names(mut t, p, data)?
     let out: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    for ti in t.tpi.begin..t.tpi.end {
+    let want: str = squeeze(text)
+    for key in t.names.keys_view() {
         if out.len() >= limit { break }
-        let r: Rec = t.record(p, data, ti)?
-        if !is_udt(r.kind) { continue }
-        let u: Udt = Udt.parse(r)?
-        if !u.fwdref && u.name.contains(text) && !seen.contains(u.name.clone()) {
-            seen.insert(u.name.clone())
-            out.push(u.name.clone())
-        }
+        if key.contains(want) { out.push(key.clone()) }
     }
     out
 }

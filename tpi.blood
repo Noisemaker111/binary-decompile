@@ -165,6 +165,33 @@ pub fn Tpi.named(mut t: Tpi, msf: Msf, data: [u8], name: str) -> Vec<u32> fails 
     out
 }
 
+/// Every class, struct, union and enum record with its type index, read in one pass (a stretch
+/// between two offset anchors at a time).
+pub fn Tpi.udts(t: Tpi, msf: Msf, data: [u8]) -> Vec<(u32, Udt)> fails { Fail } {
+    let out: Vec<(u32, Udt)> = []
+    for i in 0..t.anchors.len() {
+        let a: Anchor = t.anchors[i]
+        let stop: u64 = if i + 1 < t.anchors.len() { t.anchors[i + 1].off } else { t.records }
+        let block: Vec<u8> = msf.slice(data, t.stream, t.header + a.off, stop - a.off)?
+        let at: u64 = 0
+        let ti: u32 = a.ti
+        while at + 4 <= block.len() {
+            let len: u64 = read_u16(block, at)?.to_u64()
+            if len < 2 || at + 2 + len > block.len() {
+                fail Fail { what: "PDB type record 0x${hex(ti.to_u64())} is truncated" }
+            }
+            let kind: u16 = read_u16(block, at + 2)?
+            if is_udt(kind) {
+                let body: Vec<u8> = block.slice(at + 4, at + 2 + len)
+                out.push((ti, Udt.parse(Rec { kind, data: body })?))
+            }
+            at += len + 2
+            ti += 1
+        }
+    }
+    out
+}
+
 // ---- Record pieces ----
 
 /// A cursor over one record body.

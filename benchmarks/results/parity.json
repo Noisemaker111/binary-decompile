@@ -1,0 +1,26 @@
+{
+ "sleigh": {
+  "bash": {
+   "instructions": 241709,
+   "differ": 0
+  },
+  "libc.so.6": {
+   "instructions": 385548,
+   "differ": 0
+  },
+  "libsqlite3.so.0.8.6": {
+   "instructions": 274745,
+   "differ": 0
+  },
+  "ShooterGame.exe": {
+   "instructions": 14336090,
+   "differ": 2,
+   "why": "two 16-byte instructions, longer than x86 allows: Ghidra decodes them, this tool refuses"
+  }
+ },
+ "layouts": {
+  "classes": 3000,
+  "members": 39677,
+  "differ": 0
+ }
+}

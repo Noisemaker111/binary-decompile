@@ -1,0 +1,83 @@
+[
+ {
+  "binary": "bash",
+  "functions": 1898,
+  "asked": 1898,
+  "replies": 1898,
+  "ok": 1898,
+  "ok_without_body": 0,
+  "with_warnings": 898,
+  "seconds": 82.8,
+  "failed": []
+ },
+ {
+  "binary": "libc.so.6",
+  "functions": 2317,
+  "asked": 2317,
+  "replies": 2317,
+  "ok": 2311,
+  "ok_without_body": 0,
+  "with_warnings": 1203,
+  "seconds": 161.5,
+  "failed": [
+   {
+    "rva": "0x5fc60",
+    "name": "__isoc23_vfscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   },
+   {
+    "rva": "0x5fc70",
+    "name": "__isoc23_vscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   },
+   {
+    "rva": "0x60010",
+    "name": "__isoc99_vfscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   },
+   {
+    "rva": "0x60020",
+    "name": "__isoc99_vscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   },
+   {
+    "rva": "0x6b7b0",
+    "name": "vfscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   },
+   {
+    "rva": "0x8f980",
+    "name": "vscanf",
+    "error": "control flow reaches 0xea85d0ff, which has no bytes in the file"
+   }
+  ]
+ },
+ {
+  "binary": "libsqlite3.so.0.8.6",
+  "functions": 1453,
+  "asked": 1453,
+  "replies": 1453,
+  "ok": 1453,
+  "ok_without_body": 0,
+  "with_warnings": 547,
+  "seconds": 39.3,
+  "failed": []
+ },
+ {
+  "binary": "ShooterGame.exe",
+  "functions": 122304,
+  "asked": 1000,
+  "replies": 1000,
+  "ok": 999,
+  "ok_without_body": 0,
+  "with_warnings": 237,
+  "seconds": 573.1,
+  "failed": [
+   {
+    "rva": "0x264c7e0",
+    "name": "FD3D11DynamicRHI::RHIResizeViewport",
+    "error": "decompiling 0x14264c7e0 failed: Low-level Error: PTRSUB off of non structured pointer type"
+   }
+  ]
+ }
+]

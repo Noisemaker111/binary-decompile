@@ -91,30 +91,47 @@ python3 -I tools/parity.py Game.exe Game.pdb --sample 3000    # layouts against 
 
 `blood test` needs `setup`, `clang-18`, `lld-link-18` and `g++`.
 
-Measured while building it:
+Last measured:
 
-- Decoding: all 241,709 instructions of `/usr/bin/bash` give the same text and p-code as Ghidra.
-- Layouts: 2,296 classes with 44,039 members from a large game PDB match `llvm-pdbutil`.
-- Robustness: 300 random functions of a large game binary all decompiled; 73 of them carry
-  decompiler warnings, mostly removed unreachable blocks.
+- Returned C: all 1,898 functions of `bash` and 1,453 of SQLite, 2,311 of 2,317 in glibc (the six
+  `vfscanf` wrappers fail on a tail call), and 999 of 1,000 random functions of a large game binary.
+  Returned C is not proof that it is right; many carry decompiler warnings.
+- Decoding: 902,002 instructions of those three libraries give the same text and p-code as Ghidra;
+  of 14.3 million in the game binary, 2 differ (16-byte encodings, longer than x86 allows, which
+  this tool refuses).
+- Layouts: 39,677 members of 3,000 classes from the game PDB match `llvm-pdbutil`.
 
 ## Speed
 
-On a busy 8-core machine (load average 30 to 50), so expect variation:
+![Benchmarks](benchmarks/binary-decompile-bench.png)
 
-| Query | Time | Peak memory |
+Median wall time on a shared Xeon E3-1270 v6 (8 threads), load average 3 to 15.
+
+| One command, new process | `binary-decompile` | Java Ghidra 12.2 headless |
 | --- | --- | --- |
-| `decompile /usr/bin/bash readline` | 0.2–0.8 s | 26 MB |
-| the same in Java Ghidra, project already analyzed | 45 s | 550 MB |
-| the same in Java Ghidra, first run (import and analysis) | 449 s | 1.7 GB |
-| `disasm`, large game binary and PDB | 0.15–0.3 s | |
-| `struct`, large game PDB | 0.4–0.7 s | 150 MB |
-| `decompile`, a mid-sized method of a large game binary | 0.8–2.4 s | 230 MB |
-| `decompile`, a very large method of the same | 1.4–3.6 s | 310 MB |
+| Decompile a 90th-percentile function of `bash`, SQLite, glibc | 96–135 ms, 26 MB | 9.7–13.2 s, 520 MB (project already analyzed) |
+| The first time (import and analysis) | the same | 114–218 s |
 
-Very large methods can take more than one second on a loaded machine. The largest one timed used
-about 0.6 s of CPU; its time on a quiet machine has not been measured. `batch` loads the binary and
-PDB once for many questions.
+Once both are running (`batch` against a Ghidra script that stays up), 200 random functions take
+about the same per function: 34–62 ms against 32–75 ms. Java Ghidra has whole-program analysis,
+so its C is often richer.
+
+| Large game binary (82 MB, 336 MB PDB) | Median |
+| --- | --- |
+| `decompile`, 105 and 511 byte methods | 224 and 255 ms |
+| `decompile`, 9,843 byte method (1,607 lines of C) | 4.9 s |
+| `struct AActor` (`llvm-pdbutil dump -types`: 8.8 s) | 83 ms |
+| `symbols --filter` (`llvm-pdbutil dump -publics`: 742 ms) | 121 ms |
+| `disasm` (GNU `objdump`, without PDB names: 48 ms) | 117 ms |
+
+To repeat it (needs GNU `time` and `objdump`, `llvm-pdbutil`, Java and an unpacked Ghidra release):
+
+```sh
+python3 -I benchmarks/bench.py --tool binary-decompile --ghidra ghidra_12.2_PUBLIC \
+    --pe Game.exe --pdb Game.pdb --out benchmarks/results/timings.json /usr/bin/bash
+python3 -I benchmarks/correctness.py /usr/bin/bash
+python3 -I benchmarks/chart.py --chrome chromium
+```
 
 ## License and credit
 

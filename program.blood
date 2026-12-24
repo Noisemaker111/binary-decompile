@@ -19,6 +19,8 @@ pub struct DataRef {
     name: str
     /// Type index in the PDB, 0 when unknown.
     ti: u32
+    /// Bytes an ELF symbol or export records, 0 when unknown.
+    size: u64
 }
 
 pub struct Module_ {
@@ -205,7 +207,7 @@ pub fn Program.func_containing(mut p: Program, pdb: [u8], addr: u64) -> Option<F
     if sym_floor(p.syms, addr) is .Some(i) {
         let s: view NamedSym = p.syms[i]
         if s.func && (addr == s.addr || addr - s.addr < s.size) {
-            return .Some(Func { addr: s.addr, size: s.size, name: demangle(s.name), ti: 0, params: [], thunk: false })
+            return .Some(Func { addr: s.addr, size: s.size, name: bare_name(demangle(s.name)), ti: 0, params: [], thunk: false })
         }
     }
     if frame_of(p.image, addr) is .Some(r) {
@@ -225,13 +227,13 @@ pub fn Program.data_at(mut p: Program, pdb: [u8], addr: u64) -> Option<DataRef> 
             for d in g.datas {
                 if d.rva == rva { ti = d.ti }
             }
-            return .Some(DataRef { addr, name, ti })
+            return .Some(DataRef { addr, name, ti, size: 0 })
         }
     }
     if sym_floor(p.syms, addr) is .Some(i) {
         let s: view NamedSym = p.syms[i]
         if !s.func && addr == s.addr {
-            return .Some(DataRef { addr, name: demangle(s.name), ti: 0 })
+            return .Some(DataRef { addr, name: demangle(s.name), ti: 0, size: s.size })
         }
     }
     .None
@@ -298,7 +300,12 @@ pub fn Program.resolve(mut p: Program, pdb: [u8], q: str) -> Vec<u64> needs { Cx
     }
     if out.is_empty() {
         for s in p.syms {
-            if s.name == q || demangle(s.name) == q {
+            if s.name == q {
+                add_unique(mut out, s.addr)
+                continue
+            }
+            let text: str = demangle(s.name)
+            if text == q || (s.func && bare_name(text) == q) {
                 add_unique(mut out, s.addr)
             }
         }

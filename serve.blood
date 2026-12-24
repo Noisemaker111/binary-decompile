@@ -459,9 +459,9 @@ priv fn mapped_data(mut s: Session, mut p: Program, bin: [u8], pdb: [u8], addr: 
         data_symbol_open(mut e, d.name, true, readonly)
         enc_type(mut e, mut p.dbg[0], pdb, d.ti)?
     } else {
-        size = 1
+        size = std.num.max(d.size, 1u64)
         data_symbol_open(mut e, d.name, false, readonly)
-        enc_core(mut e, "undefined1")
+        enc_unknown(mut e, size)
     }
     e.close(ELEM_SYMBOL)
     doc_close(mut e, space, addr, size)

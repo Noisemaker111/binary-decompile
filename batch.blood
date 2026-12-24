@@ -1,0 +1,126 @@
+namespace binary_decompile
+
+// `batch`: one command per input line against one loaded program and one decompiler process, one
+// JSON reply per line.
+//
+//   decompile <symbol|0xRVA>
+//   disasm <symbol|0xRVA>
+//   symbols <text>
+//   struct <TypeName>
+
+priv fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn reply_ok(line: str, result: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":true,\"query\":${quoted(line)},\"result\":$result}\n"))?
+}
+
+priv fn reply_error(line: str, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":false,\"query\":${quoted(line)},\"error\":${quoted(message)}}\n"))?
+}
+
+struct Batch {
+    program: Program
+    session: Session
+    kit: Kit
+}
+
+/// The JSON result of one non-decompile line.
+priv fn answer_line(mut b: Batch, bin: [u8], pdb: [u8], verb: str, rest: str) -> str needs { Cxx } fails { Fail } {
+    if verb == "disasm" {
+        let f: Func = locate_function(mut b.program, pdb, rest)?
+        let row: DisasmRow = disassemble(mut b.program, bin, pdb, b.session.sleigh, f, 0)?
+        return std.json.encode(row)
+    }
+    if verb == "symbols" {
+        let hits: Vec<Hit> = b.program.search(pdb, rest, 0)?
+        return std.json.encode(symbol_rows(b.program.image, hits))
+    }
+    if verb == "struct" {
+        if b.program.dbg.is_empty() { fail Fail { what: "struct needs --pdb" } }
+        let rows: Vec<StructRow> = struct_rows_of(mut b.program.dbg[0], pdb, rest)?
+        return std.json.encode(rows)
+    }
+    fail Fail { what: "unknown batch command `$verb` (decompile, disasm, symbols, struct)" }
+}
+
+priv fn split_line(line: str) -> (str, str) {
+    let at: u64 = line.find(" ") catch { _ => line.len() }
+    let verb: str = line[0..at].clone()
+    let rest: str = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+    (verb, rest)
+}
+
+/// Serves lines from `start` with one decompiler process until the input ends or a decompile fails
+/// (the process is then replaced). Returns the next line and the number of failures.
+priv fn serve_lines(mut b: Batch, bin: [u8], pdb: [u8], lines: Vec<str>, start: u64, mut failed: u64) -> u64 needs { Cxx, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed } {
+    let n: Native = Native.start(b.kit, mut b.session, mut b.program, bin, pdb)?
+    errdefer n.stop()
+    let at: u64 = start
+    let used: bool = false
+    while at < lines.len() {
+        let line: str = lines[at].trim()
+        at += 1
+        if line.len() == 0 { continue }
+        let parts: (str, str) = split_line(line)
+        if parts.0 == "decompile" {
+            try {
+                if used { n.flush(mut b.session, mut b.program, bin, pdb)? }
+                used = true
+                let row: CodeRow = decompile_one(mut n, mut b.session, mut b.program, bin, pdb, parts.1)?
+                reply_ok(line, std.json.encode(row))?
+            } catch {
+                Fail { what } => {
+                    reply_error(line, what)?
+                    failed += 1
+                    break
+                }
+                std.sys.IoError { kind, path } => {
+                    reply_error(line, "I/O error ($kind) $path")?
+                    failed += 1
+                    break
+                }
+                std.Malformed { at } => {
+                    reply_error(line, "the decompiler sent malformed data (byte $at)")?
+                    failed += 1
+                    break
+                }
+            }
+        } else {
+            try {
+                reply_ok(line, answer_line(mut b, bin, pdb, parts.0, parts.1)?)?
+            } catch {
+                Fail { what } => {
+                    reply_error(line, what)?
+                    failed += 1
+                }
+                e => {
+                    reply_error(line, "I/O error: ${e}")?
+                    failed += 1
+                }
+            }
+        }
+    }
+    n.stop()
+    at
+}
+
+pub fn batch(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.args.len() != 1 { fail Fail { what: "batch takes one binary and reads commands from stdin" } }
+    let kit: Kit = Kit.locate()?
+    let program: Program = Program.load(bin, pdb)?
+    let session: Session = Session.open(kit, o.depth)?
+    let b: Batch = Batch { program, session, kit }
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let lines: Vec<str> = input.to_str()?.lines()
+    let failed: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        at = serve_lines(mut b, bin, pdb, lines, at, mut failed)?
+    }
+    if failed > 0 {
+        fail Fail { what: "$failed batch command(s) failed (see the replies above)" }
+    }
+}

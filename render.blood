@@ -1,0 +1,291 @@
+namespace binary_decompile
+
+// What each command prints, as text for people and as JSON for scripts.
+
+@derive(std.Json)
+pub struct SymbolRow {
+    rva: u64
+    size: u64
+    kind: str
+    name: str
+    mangled: str
+}
+
+@derive(std.Json)
+pub struct FieldRow {
+    offset: u64
+    size: u64
+    bit: u32
+    bits: u32
+    kind: str
+    name: str
+    decl: str
+    from: str
+}
+
+@derive(std.Json)
+pub struct ValueRow {
+    name: str
+    value: i64
+}
+
+@derive(std.Json)
+pub struct StructRow {
+    name: str
+    kind: str
+    size: u64
+    fields: Vec<FieldRow>
+    values: Vec<ValueRow>
+}
+
+@derive(std.Json)
+pub struct CodeRow {
+    name: str
+    rva: u64
+    size: u64
+    signature: str
+    code: str
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct InsnRow {
+    rva: u64
+    bytes: str
+    text: str
+    target: str
+}
+
+@derive(std.Json)
+pub struct DisasmRow {
+    name: str
+    rva: u64
+    size: u64
+    instructions: Vec<InsnRow>
+}
+
+pub fn hex_pad(v: u64, width: u64) -> str {
+    let digits: str = hex(v)
+    let out: str = ""
+    for _ in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn rva_of(img: Image, addr: u64) -> u64 {
+    if img.pe && addr >= img.base { addr - img.base } else { addr }
+}
+
+pub fn symbol_rows(img: Image, hits: Vec<Hit>) -> Vec<SymbolRow> {
+    let out: Vec<SymbolRow> = []
+    for h in hits {
+        out.push(SymbolRow { rva: rva_of(img, h.addr), size: h.size, kind: h.kind.clone(), name: h.name.clone(), mangled: h.raw.clone() })
+    }
+    out
+}
+
+pub fn symbols_text(rows: Vec<SymbolRow>) -> str {
+    let out: str = ""
+    for r in rows {
+        out.push("0x${hex_pad(r.rva, 8)}  ${pad("0x${hex(r.size)}", 7)}  ${pad(r.kind, 5)}  ${r.name}\n")
+    }
+    out
+}
+
+priv fn kind_word(kind: u16) -> str {
+    if kind == LF_CLASS { "class" } else if kind == LF_UNION { "union" } else if kind == LF_ENUM { "enum" } else if kind == LF_INTERFACE { "interface" } else { "struct" }
+}
+
+/// The layout of the type `ti`.
+pub fn struct_row(mut d: Debug, pdb: [u8], ti: u32) -> StructRow fails { Fail } {
+    let l: Layout = d.types.layout(d.pdb, pdb, ti)?
+    let row: StructRow = StructRow { name: l.name.clone(), kind: kind_word(l.kind), size: l.size, fields: [], values: [] }
+    if l.kind == LF_ENUM {
+        for v in d.types.enumerators(d.pdb, pdb, l.ti)? {
+            row.values.push(ValueRow { name: v.name.clone(), value: v.value.to_i64() })
+        }
+        return row
+    }
+    for f in l.fields {
+        let decl: str = ""
+        let kind: str = "member"
+        if f.kind == FIELD_BASE {
+            kind = "base"
+            decl = f.name.clone()
+        } else if f.kind == FIELD_VBASE {
+            kind = "virtual base"
+            decl = f.name.clone()
+        } else if f.kind == FIELD_VFPTR {
+            kind = "vfptr"
+            decl = "void** __vfptr"
+        } else {
+            decl = d.types.decl(d.pdb, pdb, f.ti, f.name)?
+            if f.bits != 0 { decl.push(" : ${f.bits}") }
+        }
+        row.fields.push(FieldRow { offset: f.offset, size: f.size, bit: f.bit, bits: f.bits, kind, name: f.name.clone(), decl, from: f.from.clone() })
+    }
+    row
+}
+
+pub fn struct_text(row: StructRow) -> str {
+    let out: str = "${row.kind} ${row.name}  // size 0x${hex(row.size)} (${row.size})\n"
+    for v in row.values {
+        out.push("  ${v.name} = ${v.value}\n")
+    }
+    let from: str = row.name.clone()
+    for f in row.fields {
+        if f.kind == "base" || f.kind == "virtual base" {
+            let at: str = if f.offset == NO_OFFSET { "offset set at run time" } else { "at 0x${hex_pad(f.offset, 3)}" }
+            out.push("  // ${f.from} : ${f.kind} ${f.name}, $at, size 0x${hex(f.size)}\n")
+            continue
+        }
+        if f.from != from {
+            from = f.from.clone()
+            out.push("  // fields of $from\n")
+        }
+        let at: str = "0x${hex_pad(f.offset, 3)}"
+        if f.bits != 0 { at.push(".${f.bit}") }
+        out.push("  ${pad(at, 9)} ${pad("+0x${hex(f.size)}", 8)} ${f.decl};\n")
+    }
+    out
+}
+
+/// `ret Name(args)` from the function's PDB type; empty when nothing records one.
+pub fn signature_text(mut p: Program, pdb: [u8], f: Func) -> str fails { Fail } {
+    if f.ti == 0 || p.dbg.is_empty() { return "" }
+    p.dbg[0].spell(pdb, f.ti, f.name)?
+}
+
+pub fn Debug.spell(mut d: Debug, data: [u8], ti: u32, name: str) -> str fails { Fail } {
+    d.types.decl(d.pdb, data, ti, name)?
+}
+
+/// The single function `query` names; fails with the candidates when it is ambiguous.
+pub fn locate_function(mut p: Program, pdb: [u8], query: str) -> Func needs { Cxx } fails { Fail } {
+    let found: Vec<u64> = p.resolve(pdb, query)?
+    if found.is_empty() {
+        let near: Vec<Hit> = p.search(pdb, query, 8)?
+        let message: str = "no symbol named `$query`"
+        if !near.is_empty() {
+            message.push("; close matches:")
+            for h in near {
+                message.push("\n  0x${hex_pad(rva_of(p.image, h.addr), 8)}  ${h.name}")
+            }
+        }
+        fail Fail { what: message }
+    }
+    if found.len() > 1 {
+        let message: str = "`$query` names ${found.len()} addresses; give one of them instead:"
+        for i in 0..std.num.min(found.len(), 40u64) {
+            let addr: u64 = found[i]
+            let text: str = ""
+            if p.func_containing(pdb, addr)? is .Some(f) {
+                text = signature_text(mut p, pdb, f)?
+                if text.len() == 0 { text = f.name.clone() }
+            }
+            message.push("\n  0x${hex(rva_of(p.image, addr))}  $text")
+        }
+        fail Fail { what: message }
+    }
+    let addr: u64 = found[0]
+    let .Some(i) = p.image.section_of(addr) else {
+        fail Fail { what: "0x${hex(addr)} is not inside the binary" }
+    }
+    if !p.image.sections[i].exec {
+        fail Fail { what: "`$query` is data (in ${p.image.sections[i].name}), not a function" }
+    }
+    if p.func_containing(pdb, addr)? is .Some(f) {
+        return f.clone()
+    }
+    // Code no record covers: decompile from the address asked for.
+    Func { addr, size: 0, name: "sub_${hex(addr)}", ti: 0, params: [], thunk: false }
+}
+
+priv fn target_name(mut p: Program, pdb: [u8], addr: u64) -> str needs { Cxx } fails { Fail } {
+    if p.image.imports.lookup(addr) is .Some(name) { return "[$name]" }
+    let .Some(i) = p.image.section_of(addr) else { return "" }
+    if p.image.sections[i].exec {
+        if p.func_containing(pdb, addr)? is .Some(f) {
+            if f.addr == addr { return f.name.clone() }
+            return "${f.name}+0x${hex(addr - f.addr)}"
+        }
+        return ""
+    }
+    if p.data_at(pdb, addr)? is .Some(d) { return d.name.clone() }
+    ""
+}
+
+/// Instructions of the function at `f`, up to its recorded end (or `count` instructions).
+pub fn disassemble(mut p: Program, bin: [u8], pdb: [u8], s: Sleigh, f: Func, count: u64) -> DisasmRow needs { Cxx } fails { Fail } {
+    if f.size == 0 && count == 0 {
+        fail Fail { what: "nothing records where ${f.name} ends; pass --count N" }
+    }
+    let row: DisasmRow = DisasmRow { name: f.name.clone(), rva: rva_of(p.image, f.addr), size: f.size, instructions: [] }
+    let insn: Insn = Insn.new()
+    let code: Pcode = Pcode.new()
+    let at: u64 = f.addr
+    while (count == 0 && at < f.addr + f.size) || (count != 0 && row.instructions.len() < count) {
+        let bytes: Vec<u8> = []
+        if p.image.copy_at(bin, at, 16, mut bytes) == 0 {
+            fail Fail { what: "0x${hex(at)} has no bytes in the file" }
+        }
+        s.decode(mut insn, at, bytes)?
+        let text: str = s.text(mut insn)?
+        s.pcode(mut insn, mut code)?
+        // Name what the instruction reaches: a branch or memory operand in `ram`, or an address
+        // built into a register.
+        let target: str = ""
+        for op in code.ops {
+            if target.len() > 0 { break }
+            for i in 0..op.in_count {
+                let v: VData = code.vars[(op.in_start + i).to_u64()]
+                let direct: bool = v.space == s.sla.default_space
+                let constant: bool = op.opc == 1 && v.space == 0 && v.size == 8
+                if direct || constant {
+                    if direct && (op.opc == 4 || op.opc == 5) && v.offset >= f.addr && v.offset < f.addr + f.size { continue }
+                    target = target_name(mut p, pdb, v.offset)?
+                    if target.len() > 0 { break }
+                }
+            }
+        }
+        let shown: str = ""
+        for i in 0..insn.length.to_u64() {
+            shown.push(hex_pad(bytes[i].to_u64(), 2))
+        }
+        row.instructions.push(InsnRow { rva: rva_of(p.image, at), bytes: shown, text, target })
+        at += insn.length.to_u64()
+    }
+    row
+}
+
+pub fn disasm_text(row: DisasmRow) -> str {
+    let out: str = "; ${row.name}  rva 0x${hex(row.rva)}  size 0x${hex(row.size)}\n"
+    for i in row.instructions {
+        out.push("0x${hex_pad(i.rva, 8)}  ${pad(i.bytes, 20)}  ${i.text}")
+        if i.target.len() > 0 {
+            out.push("    ; ${i.target}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn code_text(row: CodeRow) -> str {
+    let out: str = "// ${row.name}  rva 0x${hex(row.rva)}  size 0x${hex(row.size)}\n"
+    for w in row.warnings {
+        out.push("// decompiler warning: ${w.trim()}\n")
+    }
+    out.push(row.code)
+    out.push("\n")
+    out
+}

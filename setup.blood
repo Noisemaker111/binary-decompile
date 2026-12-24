@@ -1,0 +1,47 @@
+namespace binary_decompile
+
+// `setup`: takes the five files this tool needs out of the official Ghidra release, after checking
+// the download's SHA-256.
+
+const RELEASE_URL: str = "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
+const RELEASE_SHA256: str = "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
+
+priv fn tool(move argv: Vec<str>) -> str needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let name: str = argv[0].clone()
+    let out: std.sys.Output = std.sys.Process.run_status(std.sys.argv_command(argv))?
+    let ok: std.sys.Exit = .Code { code: 0 }
+    if out.status != ok {
+        fail Fail { what: "$name failed: ${out.stderr.trim()}" }
+    }
+    out.stdout.clone()
+}
+
+pub fn setup() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail Fail { what: "HOME is not set" }
+    }
+    let dir: str = if std.sys.Env.var("BINARY_DECOMPILE_GHIDRA") is .Some(d) { d.clone() } else { "$home/.cache/binary-decompile/ghidra-12.2" }
+    let downloads: str = "$home/.cache/binary-decompile/dl"
+    std.sys.Fs.make_dir_all(downloads)?
+    std.sys.Fs.make_dir_all(dir)?
+    let zip: str = "$downloads/ghidra_12.2.zip"
+    if !std.sys.Fs.exists(zip)? {
+        std.sys.Stdio.eprintln("downloading Ghidra 12.2 (570 MB)...")
+        let _ = tool(["curl", "-fsSL", "--retry", "3", "-o", "$zip.part", RELEASE_URL.clone()])?
+        let _ = tool(["mv", "$zip.part", zip.clone()])?
+    }
+    let sum: str = tool(["sha256sum", zip.clone()])?
+    if !sum.starts_with(RELEASE_SHA256) {
+        fail Fail { what: "$zip does not match the released SHA-256; delete it and run setup again" }
+    }
+    let root: str = "ghidra_12.2_PUBLIC/Ghidra"
+    let languages: str = "$root/Processors/x86/data/languages"
+    let _ = tool([
+        "unzip", "-o", "-q", "-j", zip.clone(),
+        "$root/Features/Decompiler/os/linux_x86_64/decompile",
+        "$languages/x86-64.sla", "$languages/x86-64.pspec", "$languages/x86-64-win.cspec", "$languages/x86-64-gcc.cspec",
+        "-d", dir.clone(),
+    ])?
+    let _ = tool(["chmod", "755", "$dir/decompile"])?
+    std.sys.Stdio.eprintln("Ghidra files are in $dir")
+}

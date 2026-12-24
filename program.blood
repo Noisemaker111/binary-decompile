@@ -101,6 +101,13 @@ pub fn Program.load(bin: [u8], pdb: [u8]) -> Program fails { Fail } {
     Program { image, dbg, syms }
 }
 
+/// A PDB with no binary beside it: symbols and their RVAs only.
+pub fn Program.pdb_only(pdb: [u8]) -> Program fails { Fail } {
+    let dbg: Vec<Debug> = []
+    dbg.push(Debug.open(pdb)?)
+    Program { image: Image { pe: true, base: 0, sections: [], imports: Map.new(), frames: [] }, dbg, syms: [] }
+}
+
 /// Index of the last symbol at or before `addr`.
 priv fn sym_floor(syms: [NamedSym], addr: u64) -> Option<u64> {
     let lo: u64 = 0

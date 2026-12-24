@@ -1,83 +1,247 @@
 namespace binary_decompile
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+const USAGE: str = """
+usage:
+  binary-decompile symbols <bin|pdb> [--pdb FILE] [--filter TEXT] [--limit N] [--json]
+  binary-decompile struct <pdb> <TypeName> [--json]
+  binary-decompile decompile <bin> [--pdb FILE] <symbol|0xRVA>... [--type-depth N] [--json]
+  binary-decompile disasm <bin> [--pdb FILE] <symbol|0xRVA> [--count N] [--json]
+  binary-decompile batch <bin> [--pdb FILE]      (one command per stdin line, one JSON reply per line)
+  binary-decompile setup                         (fetch the Ghidra decompiler and x86-64 specs)
+"""
+
+pub struct Opts {
+    command: str
+    args: Vec<str>
+    pdb: str
+    filter: str
+    limit: u64
+    count: u64
+    depth: u32
+    json: bool
+}
+
+priv fn number(text: str, flag: str) -> u64 fails { Fail } {
+    std.num.parse_u64(text) catch {
+        e => fail Fail { what: "$flag needs a number, not `$text`" }
+    }
+}
+
+priv fn parse_opts(argv: Vec<str>) -> Opts fails { Fail } {
+    if argv.is_empty() { fail Fail { what: USAGE.clone() } }
+    let o: Opts = Opts { command: argv[0].clone(), args: [], pdb: "", filter: "", limit: 0, count: 0, depth: 2, json: false }
+    let i: u64 = 1
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            o.args.push(a)
+            continue
+        }
+        if a == "--json" {
+            o.json = true
+            continue
+        }
+        if i >= argv.len() { fail Fail { what: "$a needs a value" } }
+        let v: str = argv[i].clone()
+        i += 1
+        if a == "--pdb" {
+            o.pdb = v
+        } else if a == "--filter" {
+            o.filter = v
+        } else if a == "--limit" {
+            o.limit = number(v, a)?
+        } else if a == "--count" {
+            o.count = number(v, a)?
+        } else if a == "--type-depth" {
+            o.depth = number(v, a)?.to_u32()
+        } else {
+            fail Fail { what: "unknown option $a\n$USAGE" }
+        }
+    }
+    o
+}
+
+priv fn open_map(path: str) -> std.ReadMap needs { std.os.Libc } fails { Fail } {
+    std.os.mmap_ro(path) catch {
+        e => fail Fail { what: "cannot map $path: ${e}" }
+    }
+}
+
+priv fn close_map(move m: std.ReadMap) {
+    m.close() catch { e => () }
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+}
+
+priv fn is_pdb(data: [u8]) -> bool {
+    let magic: [u8] = "Microsoft C/C++ MSF"
+    data.len() >= magic.len() && data[0..magic.len()] == magic
+}
+
+priv fn symbols(o: Opts, data: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let only_pdb: bool = is_pdb(data)
+    let p: Program = if only_pdb { Program.pdb_only(data)? } else { Program.load(data, pdb)? }
+    let debug: [u8] = if only_pdb { data } else { pdb }
+    let hits: Vec<Hit> = p.search(debug, o.filter, o.limit)?
+    if hits.is_empty() {
+        fail Fail { what: "no symbol name contains `${o.filter}`" }
+    }
+    let rows: Vec<SymbolRow> = symbol_rows(p.image, hits)
+    if o.json {
+        print("${std.json.encode(rows)}\n")?
+    } else {
+        print(symbols_text(rows))?
+    }
+}
+
+/// Every distinct definition of `name`, rendered.
+pub fn struct_rows_of(mut d: Debug, pdb: [u8], name: str) -> Vec<StructRow> fails { Fail } {
+    let found: Vec<u32> = d.types.find(d.pdb, pdb, name)?
+    if found.is_empty() {
+        let near: Vec<str> = d.types.similar(d.pdb, pdb, name, 12)?
+        let message: str = "the PDB defines no type named `$name`"
+        if !near.is_empty() {
+            message.push("; names containing it:\n  ${std.text.join(near, "\n  ")}")
+        }
+        fail Fail { what: message }
+    }
+    let out: Vec<StructRow> = []
+    let seen: Set<str> = Set.new()
+    for ti in found {
+        let row: StructRow = struct_row(mut d, pdb, ti)?
+        if seen.insert(std.json.encode(row)) {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+priv fn structure(o: Opts, data: [u8]) needs { std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    if o.args.len() != 2 { fail Fail { what: "struct needs a PDB and one type name\n$USAGE" } }
+    if !is_pdb(data) { fail Fail { what: "struct reads a PDB; ${o.args[0]} is not one" } }
+    let d: Debug = Debug.open(data)?
+    let rows: Vec<StructRow> = struct_rows_of(mut d, data, o.args[1])?
+    if o.json {
+        print("${std.json.encode(rows)}\n")?
+        return
+    }
+    for i in 0..rows.len() {
+        if i > 0 { print("\n// another definition with the same name\n")? }
+        print(struct_text(rows[i]))?
+    }
+}
+
+priv fn code_row(mut p: Program, pdb: [u8], f: Func, done: Decompiled) -> CodeRow fails { Fail } {
+    let signature: str = signature_text(mut p, pdb, f)?
+    CodeRow { name: f.name.clone(), rva: rva_of(p.image, f.addr), size: f.size, signature, code: done.code.clone(), warnings: done.warnings.clone() }
+}
+
+pub fn decompile_one(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [u8], query: str) -> CodeRow needs { Cxx } fails { Fail, std.sys.IoError, std.Malformed } {
+    let f: Func = locate_function(mut p, pdb, query)?
+    let done: Decompiled = n.decompile(mut s, mut p, bin, pdb, f.addr)?
+    code_row(mut p, pdb, f, done)?
+}
+
+priv fn decompile_all(o: Opts, mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio } fails { Fail, std.sys.IoError, std.Malformed } {
+    let rows: Vec<CodeRow> = []
+    for i in 1..o.args.len() {
+        if i > 1 { n.flush(mut s, mut p, bin, pdb)? }
+        let row: CodeRow = decompile_one(mut n, mut s, mut p, bin, pdb, o.args[i])?
+        if o.json {
+            rows.push(move row)
+        } else {
+            if i > 1 { print("\n")? }
+            print(code_text(row))?
+        }
+    }
+    if o.json {
+        print("${std.json.encode(rows)}\n")?
+    }
+}
+
+priv fn decompile(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.args.len() < 2 { fail Fail { what: "decompile needs a binary and at least one symbol or RVA\n$USAGE" } }
+    let kit: Kit = Kit.locate()?
+    let p: Program = Program.load(bin, pdb)?
+    let s: Session = Session.open(kit, o.depth)?
+    let n: Native = Native.start(kit, mut s, mut p, bin, pdb)?
     try {
-        oracle_dump()?
+        decompile_all(o, mut n, mut s, mut p, bin, pdb)?
     } catch {
-        Fail { what } => std.sys.Stdio.eprintln(what),
-        e => std.sys.Stdio.eprintln("failed"),
+        e => {
+            n.stop()
+            fail e
+        }
+    }
+    n.stop()
+}
+
+priv fn disasm(o: Opts, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.args.len() != 2 { fail Fail { what: "disasm needs a binary and one symbol or RVA\n$USAGE" } }
+    let kit: Kit = Kit.locate()?
+    let p: Program = Program.load(bin, pdb)?
+    let s: Sleigh = kit.sleigh()?
+    let f: Func = locate_function(mut p, pdb, o.args[1])?
+    let row: DisasmRow = disassemble(mut p, bin, pdb, s, f, o.count)?
+    if o.json {
+        print("${std.json.encode(row)}\n")?
+    } else {
+        print(disasm_text(row))?
     }
 }
 
-// TEMP: same output as the C++ oracle for stdin lines "hexaddr hexbytes".
-fn oracle_dump() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error, std.Overflow, std.os.Errno } {
-    let args = std.os.args()
-    let file = std.sys.Fs.read(args[0])?
-    let s = Sleigh.new(Sla.parse(file)?, [("addrsize", 2), ("opsize", 1), ("rexprefix", 0), ("longMode", 1)])?
-    let input = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut input)? > 0 {}
-    let text = input.to_str()?
-    let x = Insn.new()
-    let p = Pcode.new()
-    let out = std.bytes.Bytes.new()
-    for line in text.lines() {
-        let parts = line.split(" ")
-        if parts.len() < 2 { continue }
-        let addr: u64 = parse_hex(parts[0])
-        let hx: [u8] = parts[1]
-        let bytes: Vec<u8> = []
-        for i in 0..hx.len() / 2 {
-            bytes.push((hexval(hx[i * 2]) << 4) | hexval(hx[i * 2 + 1]))
-        }
+priv fn run(o: Opts) needs { Cxx, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fail, std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    if o.command == "setup" {
+        setup()?
+        return
+    }
+    if o.command != "symbols" && o.command != "struct" && o.command != "decompile" && o.command != "disasm" && o.command != "batch" {
+        fail Fail { what: "unknown command `${o.command}`\n$USAGE" }
+    }
+    if o.args.is_empty() { fail Fail { what: "${o.command} needs a file\n$USAGE" } }
+    let bin: std.ReadMap = open_map(o.args[0])?
+    defer close_map(move bin)
+    let pdb: std.ReadMap = if o.pdb.len() > 0 { open_map(o.pdb)? } else { std.ReadMap.empty() }
+    defer close_map(move pdb)
+    if o.command == "symbols" {
+        if o.args.len() != 1 { fail Fail { what: "symbols takes one file; use --filter TEXT to narrow it\n$USAGE" } }
+        symbols(o, bin.view_of(), pdb.view_of())?
+    } else if o.command == "struct" {
+        structure(o, bin.view_of())?
+    } else if o.command == "decompile" {
+        decompile(o, bin.view_of(), pdb.view_of())?
+    } else if o.command == "disasm" {
+        disasm(o, bin.view_of(), pdb.view_of())?
+    } else {
+        batch(o, bin.view_of(), pdb.view_of())?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    provide { Cxx } {
         try {
-            s.decode(mut x, addr, bytes)?
-            out.push_str("${hex(addr)}: ")
-            let t = s.text(mut x)?
-            match t.find(" ") catch { _ => 0u64 } {
-                0 => { out.push_str("$t ") }
-                _ => { out.push_str(t) }
-            }
-            out.push_str(" ;len=${x.length}\n")
-            s.pcode(mut x, mut p)?
-            for op in p.ops {
-                out.push_str("  ${op.opc} ")
-                if op.has_out { show_vn(mut out, op.out) } else { out.push_str("-") }
-                for i in 0..op.in_count {
-                    out.push_str(" ")
-                    let v = p.vars[(op.in_start + i).to_u64()]
-                    if i == 0 && (op.opc == OPC_LOAD || op.opc == OPC_STORE) {
-                        out.push_str("[${s.sla.spaces[v.offset].name}]")
-                    } else {
-                        show_vn_s(mut out, s, v)
-                    }
-                }
-                out.push_str("\n")
-            }
+            run(parse_opts(std.os.args())?)?
+            0
         } catch {
-            Fail { what } => out.push_str("${hex(addr)}: BAD $what\n"),
+            Fail { what } => {
+                std.sys.Stdio.eprintln("binary-decompile: $what")
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("binary-decompile: I/O error ($kind) $path")
+                1
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("binary-decompile: text that is not UTF-8 or a number (byte $at)")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("binary-decompile: cannot unpack x86-64.sla: ${e}")
+                1
+            }
         }
     }
-    std.sys.Stdio.write_out(out.view_of())?
-}
-
-fn show_vn(mut out: std.bytes.Bytes, v: VData) {
-    let names: [str; 5] = ["const", "OTHER", "unique", "ram", "register"]
-    out.push_str("(${names[v.space.to_u64()]},0x${hex(v.offset)},${v.size})")
-}
-
-fn show_vn_s(mut out: std.bytes.Bytes, s: Sleigh, v: VData) {
-    show_vn(mut out, v)
-}
-
-fn hexval(c: u8) -> u8 {
-    if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }
-}
-
-fn parse_hex(s: str) -> u64 {
-    let v: u64 = 0
-    let b: [u8] = s
-    for c in b {
-        v = (v << 4) | hexval(c).to_u64()
-    }
-    v
 }

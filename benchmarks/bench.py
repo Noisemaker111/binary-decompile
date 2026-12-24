@@ -537,71 +537,123 @@ def count(path, pattern):
         return sum(1 for line in f if re.match(pattern, line))
 
 
-def bulk_decompile(args, binary, work):
+def decompile_rounds(args):
+    """Every function of one program from both tools, plus one 90th-percentile function asked for
+    alone. Work is done in rounds kept in `--work`; a run stops before `--budget` seconds would be
+    passed and the next run resumes. `binary` or `binary.dll:binary.pdb`."""
+    binary, _, pdb = args.elf[0].partition(":")
+    work = os.path.abspath(args.work)
+    os.makedirs(work, exist_ok=True)
+    state_path = os.path.join(work, "state.json")
+    state = {"done": [], "samples": {}, "seconds": {}}
+    if os.path.exists(state_path):
+        with open(state_path) as f:
+            state = json.load(f)
+    else:
+        os.makedirs(os.path.join(work, "inputs"))
+        for path in filter(None, (binary, pdb)):
+            private_copy(path, work)
+    # A PE's PDB sits beside it, where Java Ghidra looks for it too.
+    binary = os.path.join(work, "inputs", os.path.basename(os.path.realpath(binary)))
+    pdb = pdb and os.path.join(work, "inputs", os.path.basename(os.path.realpath(pdb)))
     name = os.path.basename(binary)
     log = lambda n: os.path.join(work, n)
     kit = os.path.expanduser("~/.cache/binary-decompile/ghidra-12.2")
     java = [os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("java")))), args.ghidra]
     headless = os.path.join(args.ghidra, "support", "analyzeHeadless")
-    rvas, fifo = log("functions.rva"), log("java.fifo")
+    rvas, fifo, project = log("functions.rva"), log("java.fifo"), log("project")
     post = ["-scriptPath", HERE, "-postScript", "DumpAll.java", rvas, fifo]
-    project = log("project")
-    ours = [args.tool, "decompile", binary]
+    extra = ["--pdb", pdb] if pdb else []
+    ours = [args.tool, "decompile", binary, *extra]
+    ghidra = Ghidra(args.ghidra, work, binary)
+    header = r"^// .*  rva 0x[0-9a-f]+  size 0x"
 
-    # The function list is whatever the whole-binary dump writes; Java is given exactly that list.
-    stream(ours, log("ours.c"))
-    with open(log("ours.c"), errors="replace") as f:
-        listed = [m[1] for m in (re.match(r"^// .*  rva 0x([0-9a-f]+)  size 0x", line) for line in f) if m]
-    with open(rvas, "w") as f:
-        f.write("".join(r + "\n" for r in listed))
+    def add(key, sample):
+        state["samples"].setdefault(key, []).append(sample)
 
-    def java_import(tag):
+    def first():
+        stream(ours, log("ours.c"))
+        with open(log("ours.c"), errors="replace") as f:
+            listed = [m[1] for m in (re.match(r"^// .*  rva 0x([0-9a-f]+)  size 0x", line) for line in f) if m]
+        with open(rvas, "w") as f:
+            f.write("".join(r + "\n" for r in listed))
         shutil.rmtree(project, ignore_errors=True)
         os.makedirs(project)
-        return stream([headless, project, "p", "-import", binary, *post], log(f"java-{tag}.c"), fifo)
+        add("warm java import", stream([headless, project, "p", "-import", binary, *post], log("java.c"), fifo))
+        funcs = functions(args.tool, binary, extra)
+        by_size = sorted((int(r, 16) for r in listed), key=lambda r: (funcs[r]["size"], r))
+        at = by_size[int(0.9 * (len(by_size) - 1))]
+        state["p90"] = {"rva": at, "size": funcs[at]["size"], "name": funcs[at]["name"]}
+        state["functions_asked"] = len(listed)
 
-    def java_analyzed(tag):
-        return stream([headless, project, "p", "-process", name, "-noanalysis", "-readOnly", *post],
-                      log(f"java-{tag}.c"), fifo)
+    def both(cache, i):
+        for who in (["ours", "java"] if i % 2 == 0 else ["java", "ours"]):
+            if cache == "cold":
+                evict([args.tool, kit, binary, pdb] if who == "ours"
+                      else [*java, project, os.path.expanduser("~/.config/ghidra"), binary, pdb])
+                state.setdefault("cold_input_still_cached", {})[who] = resident(pdb or binary)
+            argv = ours if who == "ours" else [headless, project, "p", "-process", name, "-noanalysis", "-readOnly", *post]
+            add(f"{cache} {'binary-decompile' if who == 'ours' else 'java analyzed'}",
+                stream(argv, log(who + ".c" if who == "ours" else "java.c"), None if who == "ours" else fifo))
 
-    samples = {}
-    add = lambda key, sample: samples.setdefault(key, []).append(sample)
-    java_functions = []
-    for i in range(args.import_runs):
-        print(f"{name}: import, warm cache {i + 1}", file=sys.stderr, flush=True)
-        add(("java import", "warm"), java_import("import"))
-        java_functions.append(count(log("java-import.c"), JAVA_HEADER))
-    still = {}
-    for cache in ("warm", "cold"):
-        for i in range(args.cold_runs):
-            print(f"{name}: analyzed, {cache} cache {i + 1}", file=sys.stderr, flush=True)
-            order = ["binary-decompile", "java"] if i % 2 == 0 else ["java", "binary-decompile"]
-            for who in order:
-                if who == "java":
-                    if cache == "cold":
-                        evict([*java, project, os.path.expanduser("~/.config/ghidra"), binary])
-                        still[who] = resident(binary)
-                    add(("java analyzed", cache), java_analyzed("analyzed"))
-                    java_functions.append(count(log("java-analyzed.c"), JAVA_HEADER))
-                else:
-                    if cache == "cold":
-                        evict([args.tool, kit, binary])
-                        still[who] = resident(binary)
-                    add(("binary-decompile", cache), stream(ours, log("ours.c")))
-    print(f"{name}: import, cold cache", file=sys.stderr, flush=True)
-    evict([*java, os.path.expanduser("~/.config/ghidra"), binary])
-    add(("java import", "cold"), java_import("import"))
-    shutil.rmtree(project)
+    def one(i):
+        at = state["p90"]["rva"]
+        for who in (["ours", "java"] if i % 2 == 0 else ["java", "ours"]):
+            if who == "ours":
+                seconds, peak, _ = run([args.tool, "decompile", binary, *extra, f"{at:#x}"])
+            else:
+                seconds, peak, done = ghidra.warm(project, [at], 1, "one")
+                assert done[0][1], "Ghidra could not decompile " + hex(at)
+            add("one " + who, {"wall_s": seconds, "cpu_s": seconds.cpu, "peak_mb": peak, "first_output_s": seconds})
 
-    out = {"functions_asked": len(listed),
-           "binary_decompile_functions_written": count(log("ours.c"), r"^// .*  rva 0x[0-9a-f]+  size 0x"),
-           "java_functions_written": java_functions,
-           "output": {"binary-decompile": lines_and_bytes(log("ours.c")),
-                      "java": lines_and_bytes(log("java-analyzed.c"))},
-           "cold_input_still_cached": still}
-    for (tool, cache), taken in samples.items():
-        out.setdefault(cache, {})[tool] = rows(taken)
-    return out
+    rounds = [("import", first)]
+    rounds += [(f"one {i}", lambda i=i: one(i)) for i in range(args.cold_runs)]
+    rounds += [(f"{c} {i}", lambda c=c, i=i: both(c, i)) for c in ("warm", "cold") for i in range(args.cold_runs)]
+    started = time.perf_counter()
+    for label, step in rounds:
+        if label in state["done"]:
+            continue
+        kind = label.split()[0]
+        expected = state["seconds"].get(kind, 60)
+        if time.perf_counter() - started + 1.2 * expected > args.budget:
+            break
+        print(f"{name}: {label}", file=sys.stderr, flush=True)
+        at = time.perf_counter()
+        step()
+        state["seconds"][kind] = time.perf_counter() - at
+        state["done"].append(label)
+        with open(state_path, "w") as f:
+            json.dump(state, f)
+        write_rounds(args, state, work, binary, pdb, header)
+    left = [label for label, _ in rounds if label not in state["done"]]
+    print(f"{name}: {len(left)} round(s) left" if left else f"{name}: complete", file=sys.stderr)
+
+
+def write_rounds(args, state, work, binary, pdb, header):
+    log = lambda n: os.path.join(work, n)
+
+    def digest(path):
+        with open(path, "rb") as f:
+            return {"name": os.path.basename(path), "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+
+    out = {"binary": os.path.basename(binary), "functions_asked": state["functions_asked"], "p90": state["p90"],
+           "commit": run(["git", "-C", HERE, "rev-parse", "HEAD"])[2].strip(),
+           "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "command": "python3 -I benchmarks/bench.py --section rounds " + os.path.basename(binary),
+           "machine": {"cpu": next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")),
+                       "ram_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30),
+                       "kernel": platform.release(), "load": os.getloadavg()},
+           "inputs": [digest(p) for p in (args.tool, binary, pdb) if p],
+           "output": {"binary-decompile": lines_and_bytes(log("ours.c")), "java": lines_and_bytes(log("java.c"))},
+           "functions_written": {"binary-decompile": count(log("ours.c"), header), "java": count(log("java.c"), JAVA_HEADER)},
+           # Functions Java Ghidra has no name for: nearly all of them when it did not load the PDB.
+           "java_unnamed_functions": count(log("java.c"), r"^// FUN_"),
+           "cold_input_still_cached": state.get("cold_input_still_cached", {})}
+    for key, samples in state["samples"].items():
+        cache, tool = key.split(" ", 1)
+        out.setdefault(cache, {})[tool] = rows(samples)
+    with open(args.out, "w") as f:
+        json.dump(out, f, indent=1)
 
 
 def private_copy(path, work):
@@ -630,77 +682,6 @@ def bench_bulk(args, work, result, save):
         out["elf_symbols"] = {"binary": os.path.basename(args.symtab), "bytes": os.path.getsize(args.symtab),
                               **bulk_elf_symbols(args, os.path.realpath(args.symtab), work)}
         save()
-    if "decompile" in args.bulk:
-        for binary in args.elf:
-            sub = os.path.join(work, "bulk-" + os.path.basename(binary))
-            os.makedirs(sub)
-            out.setdefault("decompile", {})[os.path.basename(binary)] = bulk_decompile(args, os.path.realpath(binary), sub)
-            save()
-
-
-# ---- The game binary: the same seeded functions from both tools ----
-
-def bench_game(args, work, result, save):
-    """Java Ghidra works from a project that already holds the analyzed game (`--game-project`,
-    made once with `analyzeHeadless DIR p -import GAME.exe`; its own timing comes from
-    `--game-import-time`, the `/usr/bin/time -v` report of that run). Both tools then decompile the
-    same functions on every core, and the same single methods one at a time."""
-    tool = args.tool
-    exe, pdb = private_copy(args.pe, work), private_copy(args.pdb, work)
-    extra = ["--pdb", pdb]
-    funcs = functions(tool, exe, extra)
-    import random
-    random.seed(11)
-    sample = sorted(random.sample(sorted(r for r in funcs if funcs[r]["size"] > 16), args.game_sample))
-    rvas, fifo = os.path.join(work, "game.rva"), os.path.join(work, "game.fifo")
-    with open(rvas, "w") as f:
-        f.write("".join(f"{r:x}\n" for r in sample))
-    log = lambda n: os.path.join(work, n)
-    headless = os.path.join(args.ghidra, "support", "analyzeHeadless")
-    process = [headless, args.game_project, "p", "-process", os.path.basename(exe), "-noanalysis", "-readOnly"]
-    ours = [tool, "decompile", exe, *extra, *(f"{r:#x}" for r in sample)]
-    java = [*process, "-scriptPath", HERE, "-postScript", "DumpAll.java", rvas, fifo]
-    kit = os.path.expanduser("~/.cache/binary-decompile/ghidra-12.2")
-    jvm = [os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("java")))), args.ghidra]
-    row = result["game"] = {"exe_bytes": os.path.getsize(exe), "pdb_bytes": os.path.getsize(pdb),
-                            "functions_in_binary": len(funcs), "functions_asked": len(sample)}
-    with open(args.game_import_time) as f:
-        report = dict(line.strip().split(": ", 1) for line in f if ": " in line)
-    clock = [float(x) for x in report["Elapsed (wall clock) time (h:mm:ss or m:ss)"].split(":")]
-    row["java_import"] = {"n": 1, "wall_s": sum(v * 60 ** i for i, v in enumerate(reversed(clock))),
-                          "peak_mb": int(report["Maximum resident set size (kbytes)"]) / 1024}
-    samples = {}
-    for cache, runs in (("warm", args.cold_runs), ("cold", args.cold_runs)):
-        for i in range(runs):
-            print(f"game: {cache} cache {i + 1}", file=sys.stderr, flush=True)
-            order = ["binary-decompile", "java"] if i % 2 == 0 else ["java", "binary-decompile"]
-            for who in order:
-                if cache == "cold":
-                    evict([tool, kit, exe, pdb] if who != "java" else [*jvm, args.game_project])
-                    row.setdefault("cold_input_still_cached", {})[who] = resident(pdb if who != "java" else exe)
-                taken = stream(ours, log("ours.c")) if who != "java" else stream(java, log("java.c"), fifo)
-                samples.setdefault((who, cache), []).append(taken)
-                row.setdefault(cache, {})[who] = rows(samples[(who, cache)])
-            row["output"] = {"binary-decompile": lines_and_bytes(log("ours.c")), "java": lines_and_bytes(log("java.c"))}
-            row["functions_written"] = {"binary-decompile": count(log("ours.c"), r"^// .*  rva 0x[0-9a-f]+  size 0x"),
-                                        "java": count(log("java.c"), JAVA_HEADER)}
-            save()
-
-    by_name = {s["name"]: r for r, s in funcs.items()}
-    ghidra = Ghidra(args.ghidra, work, exe)
-    row["one_shot"] = {}
-    for name in ("AActor::Destroy", "AActor::Tick", "UCharacterMovementComponent::PhysWalking"):
-        at = by_name[name]
-        mine, theirs = [], []
-        for _ in range(args.runs_slow):
-            print(f"game: one method {name}", file=sys.stderr, flush=True)
-            seconds, peak, _ = run([tool, "decompile", exe, *extra, f"{at:#x}"])
-            mine.append((seconds, peak))
-            seconds, peak, done = ghidra.warm(args.game_project, [at], 1, "one")
-            assert done[0][1], "Ghidra could not decompile " + name
-            theirs.append((seconds, peak))
-        row["one_shot"][name] = {"size": funcs[at]["size"], "binary-decompile": summary(mine), "java": summary(theirs)}
-        save()
 
 
 # ---- Targeted: one question ----
@@ -718,16 +699,17 @@ def main():
     ap.add_argument("--throughput", type=int, default=200)
     ap.add_argument("--objdump", default=shutil.which("objdump"))
     ap.add_argument("--pdbutil", default=shutil.which("llvm-pdbutil") or shutil.which("llvm-pdbutil-18"))
-    ap.add_argument("--section", choices=["bulk", "targeted", "game", "all"], default="all")
-    ap.add_argument("--bulk", default="types,symbols,decompile", help="which bulk dumps to time")
+    ap.add_argument("--section", choices=["bulk", "targeted", "rounds", "all"], default="all")
+    ap.add_argument("--bulk", default="types,symbols", help="which bulk dumps to time")
     ap.add_argument("--symtab", help="ELF with a full symbol table, for the whole symbol dump")
     ap.add_argument("--runs-bulk", type=int, default=10)
-    ap.add_argument("--game-project", help="directory of the Java Ghidra project holding the analyzed game")
-    ap.add_argument("--game-import-time", help="`/usr/bin/time -v` report of that import and analysis")
-    ap.add_argument("--game-sample", type=int, default=2000)
-    ap.add_argument("--import-runs", type=int, default=1, help="Java imports with a warm cache")
+    ap.add_argument("--work", help="rounds: folder that keeps the Java project and the samples so far")
+    ap.add_argument("--budget", type=float, default=280, help="rounds: stop before this many seconds")
     ap.add_argument("elf", nargs="*")
     args = ap.parse_args()
+    if args.section == "rounds":
+        decompile_rounds(args)
+        return
 
     cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
     result = {"machine": {
@@ -756,9 +738,6 @@ def main():
             json.dump(result, f, indent=1)
 
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as work:
-        if args.section == "game":
-            bench_game(args, work, result, save)
-            return
         if args.section != "targeted":
             bench_bulk(args, work, result, save)
         if args.section == "bulk":

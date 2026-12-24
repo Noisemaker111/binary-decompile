@@ -1,0 +1,10 @@
+{
+ "binary": "ShooterGameServer.exe",
+ "exe_mb": 80,
+ "pdb_mb": 383,
+ "full_analysis_stopped_after_s": 4463,
+ "full_analysis_rss_mb": 5583,
+ "load_when_stopped": [35.83, 31.13, 26.39],
+ "capped_run": {"analysis_timeout_s": 1200, "wall_s": 1357, "peak_mb": 11166,
+  "result": "timed out before the PDB's names and types were applied (all 1,000 sampled functions came out as FUN_ with no types), so its timings are not comparable and are not published"}
+}

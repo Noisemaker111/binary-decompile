@@ -221,3 +221,14 @@ pub fn Dec.skip_element(mut d: Dec) fails { Fail } {
         }
     }
 }
+
+/// Whether the attribute value at the cursor is a string.
+pub fn Dec.peek_string(d: Dec) -> bool {
+    d.at < d.data.len() && (d.data[d.at] >> 4) == 7
+}
+
+pub fn Dec.at_end(d: Dec) -> bool { d.at >= d.data.len() }
+
+pub fn Dec.at_close(d: Dec) -> bool {
+    d.at < d.data.len() && (d.data[d.at] & 0xc0) == ELEMENT_END
+}

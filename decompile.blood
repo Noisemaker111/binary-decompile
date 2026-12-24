@@ -1,0 +1,261 @@
+namespace binary_decompile
+
+// Drives Ghidra's native `decompile` program: registers the processor once, then asks for one
+// function at a time and answers its questions from the loaded binary.
+
+/// The files taken from a Ghidra release (see `binary-decompile setup`).
+pub struct Kit {
+    dir: str
+}
+
+pub fn Kit.files() -> Vec<str> {
+    ["decompile", "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec", "x86-64-gcc.cspec"]
+}
+
+pub fn Kit.locate() -> Kit needs { std.sys.Env, std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let dir: str = if std.sys.Env.var("BINARY_DECOMPILE_GHIDRA") is .Some(d) {
+        d.clone()
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            fail Fail { what: "set BINARY_DECOMPILE_GHIDRA: HOME is not set" }
+        }
+        "$home/.cache/binary-decompile/ghidra-12.2"
+    }
+    for f in Kit.files() {
+        if !std.sys.Fs.exists("$dir/$f")? {
+            fail Fail { what: "$dir/$f is missing: run `binary-decompile setup` (or point BINARY_DECOMPILE_GHIDRA at a folder holding ${std.text.join(Kit.files(), ", ")})" }
+        }
+    }
+    Kit { dir }
+}
+
+/// The disassembler half of the kit, without the decompiler process.
+pub fn Kit.sleigh(k: Kit) -> Sleigh needs { std.sys.Fs } fails { Fail, std.sys.IoError, std.compress.deflate.Error, std.Malformed } {
+    let file: Vec<u8> = std.sys.Fs.read("${k.dir}/x86-64.sla")?
+    // Context defaults from x86-64.pspec: 64-bit mode.
+    Sleigh.new(Sla.parse(file)?, [("addrsize", 2), ("opsize", 1), ("rexprefix", 0), ("longMode", 1)])?
+}
+
+pub fn Session.open(k: Kit, type_depth: u32) -> Session needs { std.sys.Fs } fails { Fail, std.sys.IoError, std.compress.deflate.Error, std.Malformed } {
+    let sleigh: Sleigh = k.sleigh()?
+    let abi: Abi = Abi.new(sleigh)?
+    Session { sleigh, insn: Insn.new(), pcode: Pcode.new(), abi, types: TypeState.new(type_depth) }
+}
+
+priv fn space_xml(mut out: str, tag: str, sp: view Space) {
+    let physical: str = if sp.physical { "true" } else { "false" }
+    out.push("<$tag name=\"${sp.name}\" index=\"${sp.index}\" size=\"${sp.size}\" bigendian=\"false\" delay=\"${sp.delay}\" physical=\"$physical\"")
+    if sp.wordsize > 1 { out.push(" wordsize=\"${sp.wordsize}\"") }
+    out.push("/>")
+}
+
+/// The translator description: the address spaces p-code refers to.
+priv fn translator_xml(s: Sleigh) -> str {
+    let out: str = "<sleigh bigendian=\"false\" uniqbase=\"0x${hex(s.sla.uniqbase)}\"><spaces defaultspace=\"${s.sla.spaces[s.sla.default_space.to_u64()].name}\">"
+    for i in 0..s.sla.spaces.len() {
+        let kind: u8 = s.sla.spaces[i].kind
+        if kind == SPACE_CONST { continue }
+        let tag: str = if kind == SPACE_OTHER { "space_other" } else if kind == SPACE_UNIQUE { "space_unique" } else { "space" }
+        space_xml(mut out, tag, s.sla.spaces[i])
+    }
+    out.push("</spaces></sleigh>")
+    out
+}
+
+priv fn coretypes_xml() -> str {
+    let out: str = "<coretypes>"
+    let cores: Vec<Core> = core_types()
+    for i in 0..cores.len() {
+        out.push("<type name=\"${cores[i].name}\" size=\"${cores[i].size}\" metatype=\"${cores[i].meta}\"")
+        if cores[i].ischar { out.push(" char=\"true\"") }
+        if cores[i].utf { out.push(" utf=\"true\"") }
+        out.push(" id=\"0x${hex(i + 1)}\"/>")
+    }
+    out.push("</coretypes>")
+    out
+}
+
+/// A running native decompiler with this program's processor registered.
+pub linear struct Native {
+    child: std.sys.IoChild
+    rx: Rx
+    arch: str
+}
+
+pub struct Reply {
+    /// The `<doc>` or status text the command returned.
+    body: Vec<u8>
+    error: str
+    warnings: Vec<str>
+}
+
+priv fn command(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [u8], name: str, params: [Vec<u8>]) -> Reply needs { Cxx } fails { Fail, std.sys.IoError, std.Malformed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    burst(mut out, B_COMMAND)
+    string_frame(mut out, name)
+    if n.arch.len() > 0 { string_frame(mut out, n.arch) }
+    for i in 0..params.len() {
+        string_frame(mut out, params[i])
+    }
+    burst(mut out, B_COMMAND_END)
+    n.child.write_all(out.view_of())?
+
+    let reply: Reply = Reply { body: [], error: "", warnings: [] }
+    let code: u8 = n.rx.next_burst(mut n.child)?
+    while (code & 1) == 1 {
+        code = n.rx.next_burst(mut n.child)?
+    }
+    if code == B_EXCEPTION {
+        let kind: Vec<u8> = n.rx.string(mut n.child)?
+        let message: Vec<u8> = n.rx.string(mut n.child)?
+        fail Fail { what: "decompiler exception (${std.text.from_utf8_lossy(kind)}): ${std.text.from_utf8_lossy(message)}" }
+    }
+    if code != B_COMMAND_RESPONSE {
+        fail Fail { what: "lost sync with the native decompiler (burst $code where a response was due)" }
+    }
+    loop {
+        let t: u8 = n.rx.next_burst(mut n.child)?
+        if t == B_COMMAND_RESPONSE_END { break }
+        if t == B_QUERY {
+            let query: Vec<u8> = n.rx.string(mut n.child)?
+            let end: u8 = n.rx.next_burst(mut n.child)?
+            out.clear()
+            answer(mut s, mut p, bin, pdb, move query, mut out)?
+            if end != B_QUERY + 1 {
+                fail Fail { what: "lost sync with the native decompiler (unterminated query)" }
+            }
+            n.child.write_all(out.view_of())?
+        } else if t == B_STRING {
+            reply.body = n.rx.string_body(mut n.child, B_STRING_END)?
+        } else if t == B_ERROR {
+            let text: Vec<u8> = n.rx.string_body(mut n.child, B_ERROR_END)?
+            reply.error = std.text.from_utf8_lossy(text)
+        } else if t == B_WARNING {
+            let text: Vec<u8> = n.rx.string_body(mut n.child, B_WARNING_END)?
+            reply.warnings.push(std.text.from_utf8_lossy(text))
+        } else if t == B_EXCEPTION {
+            let kind: Vec<u8> = n.rx.string(mut n.child)?
+            let message: Vec<u8> = n.rx.string(mut n.child)?
+            fail Fail { what: "decompiler exception (${std.text.from_utf8_lossy(kind)}): ${std.text.from_utf8_lossy(message)}" }
+        } else {
+            fail Fail { what: "lost sync with the native decompiler (unexpected burst $t)" }
+        }
+    }
+    reply
+}
+
+priv fn expect_true(r: Reply, what: str) fails { Fail } {
+    let text: str = std.text.from_utf8_lossy(r.body.view_of())
+    if text != "t" {
+        fail Fail { what: "the decompiler refused $what: ${r.error}" }
+    }
+}
+
+priv fn register(mut n: Native, k: Kit, mut s: Session, mut p: Program, bin: [u8], pdb: [u8]) needs { Cxx, std.sys.Fs } fails { Fail, std.sys.IoError, std.Malformed } {
+    let cspec: str = if p.image.pe { "x86-64-win.cspec" } else { "x86-64-gcc.cspec" }
+    let params: Vec<Vec<u8>> = []
+    params.push(std.sys.Fs.read("${k.dir}/x86-64.pspec")?)
+    params.push(std.sys.Fs.read("${k.dir}/$cspec")?)
+    params.push(std.bytes.of_str(translator_xml(s.sleigh)))
+    params.push(std.bytes.of_str(coretypes_xml()))
+    let r: Reply = command(mut n, mut s, mut p, bin, pdb, "registerProgram", params)?
+    let id: str = std.text.from_utf8_lossy(r.body.view_of())
+    if r.error.len() > 0 || id.len() == 0 {
+        fail Fail { what: "the decompiler could not load the processor spec: ${r.error}" }
+    }
+    n.arch = id
+    let off: Vec<Vec<u8>> = []
+    off.push(std.bytes.of_str(""))
+    off.push(std.bytes.of_str("notree"))
+    let r2: Reply = command(mut n, mut s, mut p, bin, pdb, "setAction", off)?
+    expect_true(r2, "to drop the syntax tree")?
+}
+
+/// Starts the native decompiler for `p`.
+pub fn Native.start(k: Kit, mut s: Session, mut p: Program, bin: [u8], pdb: [u8]) -> Native needs { Cxx, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError, std.Malformed } {
+    let child: std.sys.IoChild = std.sys.spawn_io(std.sys.command("${k.dir}/decompile"), std.sys.SpawnOptions.piped())?
+    let n: Native = Native { child, rx: Rx.new(), arch: "" }
+    try {
+        register(mut n, k, mut s, mut p, bin, pdb)?
+    } catch {
+        e => {
+            n.stop()
+            fail e
+        }
+    }
+    n
+}
+
+pub fn Native.stop(move n: Native) needs { std.sys.Process } {
+    let Native { child, rx: _, arch: _ } = n
+    child.abort()
+}
+
+pub struct Decompiled {
+    code: str
+    warnings: Vec<str>
+}
+
+priv fn flatten_markup(move doc: Vec<u8>) -> str fails { Fail, std.Malformed } {
+    let q: Dec = Dec.new(move doc)
+    let out: str = ""
+    let depth: u32 = 0
+    loop {
+        if q.at_end() { break }
+        if q.at_close() {
+            q.close()?
+            if depth == 0 { fail Fail { what: "malformed decompiler output" } }
+            depth -= 1
+            continue
+        }
+        let id: u32 = q.open()?
+        depth += 1
+        let text: bool = id == ELEM_FUNCNAME || id == ELEM_VARIABLE || id == ELEM_OP || id == ELEM_TYPE || id == ELEM_FIELD
+            || id == ELEM_SYNTAX || id == ELEM_LABEL || id == ELEM_COMMENT || id == ELEM_VALUE
+        loop {
+            let at: u32 = q.attr()?
+            if at == 0 { break }
+            if at == AT_CONTENT && text && q.peek_string() {
+                out.push(q.read_text()?)
+            } else if at == AT_INDENT && id == ELEM_BREAK {
+                let indent: u64 = q.read_uint()?
+                out.push("\n")
+                for _ in 0..indent {
+                    out.push(" ")
+                }
+            } else {
+                q.skip_value()?
+            }
+        }
+    }
+    out
+}
+
+/// Decompiles the function that starts at `addr`.
+pub fn Native.decompile(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [u8], addr: u64) -> Decompiled needs { Cxx } fails { Fail, std.sys.IoError, std.Malformed } {
+    let e: Enc = Enc.new()
+    e.open(ELEM_ADDR)
+    e.space(AT_SPACE, s.sleigh.sla.default_space)
+    e.uint(AT_OFFSET, addr)
+    e.close(ELEM_ADDR)
+    let params: Vec<Vec<u8>> = []
+    params.push(std.bytes.Bytes.into_vec(e.b.clone()))
+    let r: Reply = command(mut n, mut s, mut p, bin, pdb, "decompileAt", params)?
+    if r.error.len() > 0 {
+        fail Fail { what: "decompiling 0x${hex(addr)} failed: ${r.error}" }
+    }
+    if r.body.is_empty() {
+        fail Fail { what: "the decompiler returned nothing for 0x${hex(addr)}" }
+    }
+    let code: str = flatten_markup(move r.body.clone())?
+    if code.trim().len() == 0 {
+        fail Fail { what: "the decompiler produced no C for 0x${hex(addr)}" }
+    }
+    Decompiled { code: code.trim(), warnings: r.warnings.clone() }
+}
+
+/// Forgets every symbol and type sent so far, so the next function starts clean.
+pub fn Native.flush(mut n: Native, mut s: Session, mut p: Program, bin: [u8], pdb: [u8]) needs { Cxx } fails { Fail, std.sys.IoError, std.Malformed } {
+    let _ = command(mut n, mut s, mut p, bin, pdb, "flushNative", [])?
+    s.types = TypeState.new(s.types.limit)
+}

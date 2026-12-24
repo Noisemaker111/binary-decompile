@@ -1,0 +1,170 @@
+namespace binary_decompile
+
+// Where a Windows x64 function's parameters and result live, from its PDB signature.
+
+pub struct Abi {
+    ints: Vec<u64>
+    floats: Vec<u64>
+    rax: u64
+    xmm0: u64
+}
+
+pub fn Abi.new(s: Sleigh) -> Abi fails { Fail } {
+    let ints: Vec<u64> = []
+    for name in ["RCX", "RDX", "R8", "R9"] {
+        ints.push(s.register(name)?.offset)
+    }
+    let floats: Vec<u64> = []
+    for name in ["XMM0", "XMM1", "XMM2", "XMM3"] {
+        floats.push(s.register(name)?.offset)
+    }
+    Abi { ints, floats, rax: s.register("RAX")?.offset, xmm0: s.register("XMM0")?.offset }
+}
+
+const CLASS_VOID: u8 = 0
+const CLASS_INT: u8 = 1
+const CLASS_FLOAT: u8 = 2
+const CLASS_AGGREGATE: u8 = 3
+
+/// Register class and size of a value of type `ti`.
+priv fn classify(mut d: Debug, data: [u8], ti: u32) -> (u8, u64) fails { Fail } {
+    let cur: u32 = ti
+    for _ in 0u32..32u32 {
+        if cur < 0x1000 {
+            if cur == 0x03 { return (CLASS_VOID, 0) }
+            let size: u64 = d.types.size_of(d.pdb, data, cur)?
+            let base: u32 = cur & 0xff
+            let float: bool = cur < 0x100 && (base == 0x40 || base == 0x41 || base == 0x42)
+            return (if float { CLASS_FLOAT } else { CLASS_INT }, size)
+        }
+        let r: Rec = d.types.record(d.pdb, data, cur)?
+        if r.kind == LF_MODIFIER {
+            cur = read_u32(r.data, 0)?
+            continue
+        }
+        let size: u64 = d.types.size_of(d.pdb, data, cur)?
+        if is_udt(r.kind) && r.kind != LF_ENUM { return (CLASS_AGGREGATE, size) }
+        return (CLASS_INT, size)
+    }
+    fail Fail { what: "PDB type 0x${hex(ti.to_u64())} is modified without end" }
+}
+
+priv fn register_sized(n: u64) -> bool {
+    n == 1 || n == 2 || n == 4 || n == 8
+}
+
+pub struct Param {
+    name: str
+    ti: u32
+    /// The register or stack slot holds a pointer to the value.
+    indirect: bool
+    this: bool
+    hidden: bool
+    stack: bool
+    offset: u64
+    size: u64
+}
+
+pub struct Proto {
+    model: str
+    params: Vec<Param>
+    ret: u32
+    /// The result is written through a hidden pointer, which is also returned.
+    ret_indirect: bool
+    /// No result.
+    ret_void: bool
+    ret_offset: u64
+    ret_size: u64
+    variadic: bool
+}
+
+priv fn place(abi: Abi, position: u64, float: bool, size: u64, mut p: Param) {
+    p.size = size
+    if position < 4 {
+        p.offset = if float { abi.floats[position] } else { abi.ints[position] }
+    } else {
+        // Offsets are from the stack pointer at entry: return address, then 32 bytes of home space.
+        p.stack = true
+        p.offset = 8 + position * 8
+    }
+}
+
+priv fn blank(move name: str, ti: u32) -> Param {
+    Param { name, ti, indirect: false, this: false, hidden: false, stack: false, offset: 0, size: 8 }
+}
+
+/// The prototype of function type `ti`; `recorded` are the PDB's local names for the parameters.
+pub fn build_proto(mut d: Debug, data: [u8], abi: Abi, ti: u32, recorded: Vec<str>) -> Proto fails { Fail } {
+    let s: Signature = d.types.signature(d.pdb, data, ti)?
+    let member: bool = s.this != 0
+    let out: Proto = Proto {
+        model: if member { "__thiscall" } else { "__fastcall" },
+        params: [],
+        ret: s.ret,
+        ret_indirect: false,
+        ret_void: false,
+        ret_offset: abi.rax,
+        ret_size: 0,
+        variadic: s.variadic,
+    }
+    let rc: (u8, u64) = classify(mut d, data, s.ret)?
+    if rc.0 == CLASS_VOID {
+        out.ret_void = true
+    } else if rc.0 == CLASS_AGGREGATE && (member || !register_sized(rc.1) || (s.attrs & 1) != 0) {
+        out.ret_indirect = true
+        out.ret_size = 8
+    } else {
+        if rc.0 == CLASS_FLOAT { out.ret_offset = abi.xmm0 }
+        out.ret_size = rc.1
+    }
+
+    let names: Vec<str> = []
+    for n in recorded {
+        if n != "this" && n != "__$$ReturnUdt" { names.push(n.clone()) }
+    }
+
+    let position: u64 = 0
+    if member {
+        let p: Param = blank("this", s.this)
+        p.this = true
+        place(abi, position, false, 8, mut p)
+        out.params.push(move p)
+        position += 1
+    }
+    if out.ret_indirect {
+        let p: Param = blank("__return_storage_ptr__", s.ret)
+        p.indirect = true
+        p.hidden = true
+        place(abi, position, false, 8, mut p)
+        out.params.push(move p)
+        position += 1
+    }
+    for i in 0..s.params.len() {
+        let pt: u32 = s.params[i]
+        let c: (u8, u64) = classify(mut d, data, pt)?
+        let name: str = if i < names.len() { names[i].clone() } else { "param_${i + 1}" }
+        let p: Param = blank(move name, pt)
+        if c.0 == CLASS_AGGREGATE && !register_sized(c.1) {
+            p.indirect = true
+            place(abi, position, false, 8, mut p)
+        } else {
+            place(abi, position, c.0 == CLASS_FLOAT, c.1, mut p)
+        }
+        out.params.push(move p)
+        position += 1
+    }
+    out
+}
+
+/// Runtime functions that never return.
+pub fn never_returns(name: str) -> bool {
+    let names: [str; 17] = [
+        "abort", "exit", "_exit", "quick_exit", "ExitProcess", "__report_gsfailure", "__report_rangecheckfailure",
+        "_CxxThrowException", "__cxa_throw", "__cxa_rethrow", "__stack_chk_fail", "__assert_fail", "longjmp",
+        "std::_Xlength_error", "std::_Xout_of_range", "std::_Xbad_alloc", "std::terminate",
+    ]
+    for n in names {
+        if name == n { return true }
+    }
+    false
+}

@@ -7,6 +7,7 @@ pub const ELEM_INPUT: u32 = 2
 pub const ELEM_OUTPUT: u32 = 4
 pub const ELEM_SYMBOL: u32 = 6
 pub const ELEM_VAL: u32 = 8
+pub const ELEM_VALUE: u32 = 9
 pub const ELEM_VOID: u32 = 10
 pub const ELEM_ADDR: u32 = 11
 pub const ELEM_RANGELIST: u32 = 13
@@ -63,6 +64,7 @@ pub const CMD_GETTRACKEDREGISTERS: u32 = 256
 pub const CMD_GETUSEROPNAME: u32 = 257
 
 pub const AT_CONTENT: u32 = 1
+pub const AT_CODE: u32 = 43
 pub const AT_CONSTRUCTOR: u32 = 4
 pub const AT_DESTRUCTOR: u32 = 5
 pub const AT_EXTRAPOP: u32 = 6

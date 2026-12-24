@@ -1,0 +1,107 @@
+namespace binary_decompile
+
+// The native decompiler's framing over its stdin and stdout: bursts `\0\0\1<code>` around
+// commands, queries, strings and errors.
+
+pub const B_COMMAND: u8 = 2
+pub const B_COMMAND_END: u8 = 3
+pub const B_QUERY: u8 = 4
+pub const B_COMMAND_RESPONSE: u8 = 6
+pub const B_COMMAND_RESPONSE_END: u8 = 7
+pub const B_QUERY_RESPONSE: u8 = 8
+pub const B_QUERY_RESPONSE_END: u8 = 9
+pub const B_EXCEPTION: u8 = 10
+pub const B_BYTES: u8 = 12
+pub const B_BYTES_END: u8 = 13
+pub const B_STRING: u8 = 14
+pub const B_STRING_END: u8 = 15
+pub const B_ERROR: u8 = 16
+pub const B_ERROR_END: u8 = 17
+pub const B_WARNING: u8 = 18
+pub const B_WARNING_END: u8 = 19
+
+pub fn burst(mut out: std.bytes.Bytes, code: u8) {
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_byte(code)
+}
+
+pub fn string_frame(mut out: std.bytes.Bytes, text: [u8]) {
+    burst(mut out, B_STRING)
+    out.push_bytes(text)
+    burst(mut out, B_STRING_END)
+}
+
+/// Buffered input from the decompiler.
+pub struct Rx {
+    buf: std.bytes.Bytes
+    at: u64
+}
+
+pub fn Rx.new() -> Rx { Rx { buf: std.bytes.Bytes.with_capacity(65536), at: 0 } }
+
+priv fn Rx.fill(mut rx: Rx, mut child: std.sys.IoChild) fails { Fail, std.sys.IoError } {
+    if rx.at < rx.buf.len() { return }
+    rx.buf.clear()
+    rx.at = 0
+    if child.read_stdout_some(mut rx.buf)? == 0 {
+        fail Fail { what: "the native decompiler exited unexpectedly (it crashed on this input)" }
+    }
+}
+
+priv fn Rx.byte(mut rx: Rx, mut child: std.sys.IoChild) -> u8 fails { Fail, std.sys.IoError } {
+    rx.fill(mut child)?
+    let c: u8 = rx.buf.view_of()[rx.at]
+    rx.at += 1
+    c
+}
+
+/// Copies bytes up to the next burst into `out` and returns the burst's code.
+pub fn Rx.until_burst(mut rx: Rx, mut child: std.sys.IoChild, mut out: std.bytes.Bytes) -> u8 fails { Fail, std.sys.IoError } {
+    loop {
+        rx.fill(mut child)?
+        let v: [u8] = rx.buf.view_of()
+        let end: u64 = rx.at
+        while end < v.len() && v[end] != 0 {
+            end += 1
+        }
+        out.push_bytes(v[rx.at..end])
+        let found: bool = end < v.len()
+        rx.at = end
+        if !found { continue }
+        let c: u8 = rx.byte(mut child)?
+        while c == 0 {
+            c = rx.byte(mut child)?
+        }
+        if c == 1 {
+            return rx.byte(mut child)?
+        }
+        fail Fail { what: "lost sync with the native decompiler" }
+    }
+}
+
+/// Skips to the next burst and returns its code.
+pub fn Rx.next_burst(mut rx: Rx, mut child: std.sys.IoChild) -> u8 fails { Fail, std.sys.IoError } {
+    let skipped: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.until_burst(mut child, mut skipped)?
+}
+
+/// The body of a string stream whose opening burst has been read.
+pub fn Rx.string_body(mut rx: Rx, mut child: std.sys.IoChild, end: u8) -> Vec<u8> fails { Fail, std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let code: u8 = rx.until_burst(mut child, mut out)?
+    if code != end {
+        fail Fail { what: "lost sync with the native decompiler (burst $code where $end was due)" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A whole `<string>` frame.
+pub fn Rx.string(mut rx: Rx, mut child: std.sys.IoChild) -> Vec<u8> fails { Fail, std.sys.IoError } {
+    let code: u8 = rx.next_burst(mut child)?
+    if code != B_STRING {
+        fail Fail { what: "lost sync with the native decompiler (burst $code where a string was due)" }
+    }
+    rx.string_body(mut child, B_STRING_END)?
+}

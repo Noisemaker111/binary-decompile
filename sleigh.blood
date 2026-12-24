@@ -845,3 +845,30 @@ pub fn Sleigh.pcode(s: Sleigh, mut x: Insn, mut p: Pcode) fails { Fail } {
         p.vars[r.var.to_u64()].offset = p.labels[v.offset].wrapping_sub(r.calling.to_u64()) & Sleigh.mask_of(v.size)
     }
 }
+
+/// Where the register `name` lives in the register space.
+pub fn Sleigh.register(s: Sleigh, name: str) -> VData fails { Fail } {
+    let .Some(i) = s.regs.lookup(name.clone()) else {
+        fail Fail { what: "the processor spec has no register $name" }
+    }
+    let sym: Sym = s.sla.syms[i.to_u64()]
+    VData { space: sym.space, offset: sym.off, size: sym.size }
+}
+
+/// The name of the register at `offset` of exactly `size` bytes, else of the smallest one holding
+/// that range; empty when none does.
+pub fn Sleigh.register_name(s: Sleigh, offset: u64, size: u32) -> str {
+    let best: u32 = std.u32.MAX
+    let best_size: u32 = std.u32.MAX
+    for i in 0..s.sla.syms.len() {
+        let sym: Sym = s.sla.syms[i]
+        if sym.kind != SYM_VARNODE || sym.space != s.sla.register_space { continue }
+        if sym.off > offset || sym.off + sym.size.to_u64() < offset + size.to_u64() { continue }
+        if sym.off == offset && sym.size == size { return s.sla.names[i].clone() }
+        if sym.size < best_size {
+            best = i.to_u32()
+            best_size = sym.size
+        }
+    }
+    if best == std.u32.MAX { "" } else { s.sla.names[best.to_u64()].clone() }
+}

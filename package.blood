@@ -3,5 +3,8 @@ Package {
     version: "0.1.0"
     entry: "binary_decompile.main"
     deps: [Dep { name: "binfmt", source: .Blood }]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["bd_itanium_demangle"]
+        linux: Link { c_sources: ["demangle.c"], libs: ["stdc++"] }
+    }
 }

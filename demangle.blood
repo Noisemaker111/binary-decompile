@@ -1,0 +1,504 @@
+namespace binary_decompile
+
+// Symbol names: Itanium (ELF) through the C++ runtime, MSVC (PDB publics) down to the qualified
+// name. A name that cannot be demangled is shown as it is in the file.
+
+extern service Cxx {
+    fn itanium(name: [u8], mut out: [u8]) -> i64 = "bd_itanium_demangle";
+}
+
+pub fn demangle_itanium(name: str) -> Option<str> needs { Cxx } {
+    if !name.starts_with("_Z") { return .None }
+    // Compiler clone suffixes (`.cold`, `.part.0`) are not part of the mangling.
+    let cut: u64 = name.find(".") catch { _ => name.len() }
+    let core: str = name[0..cut].clone()
+    let out: Vec<u8> = []
+    for _ in 0u64..512u64 {
+        out.push(0)
+    }
+    let n: i64 = Cxx.itanium(core, mut out)
+    if n < 0 { return .None }
+    if n.to_u64() > out.len() {
+        while out.len() < n.to_u64() {
+            out.push(0)
+        }
+        let _ = Cxx.itanium(core, mut out)
+    }
+    let text: str = std.text.from_utf8_lossy(out[0..n.to_u64()])
+    if cut < name.len() {
+        text.push(" [clone ")
+        text.push(name[cut..name.len()])
+        text.push("]")
+    }
+    .Some(text)
+}
+
+// ---- MSVC ----
+
+struct Ms {
+    s: str
+    at: u64
+    /// Back-reference table of names (at most 10).
+    names: Vec<str>
+    /// Back-reference table of parameter types.
+    types: Vec<str>
+    depth: u32
+}
+
+priv fn bad() -> Malformed {
+    std.Malformed { at: 0 }
+}
+
+priv fn Ms.peek(m: Ms) -> u8 {
+    let b: [u8] = m.s
+    if m.at < b.len() { b[m.at] } else { 0 }
+}
+
+priv fn Ms.next(mut m: Ms) -> u8 fails { std.Malformed } {
+    let c: u8 = m.peek()
+    if c == 0 { fail bad() }
+    m.at += 1
+    c
+}
+
+priv fn Ms.eat(mut m: Ms, text: str) -> bool {
+    let b: [u8] = m.s
+    let want: [u8] = text
+    if m.at + want.len() <= b.len() && b[m.at..m.at + want.len()] == want {
+        m.at += want.len()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Ms.remember(mut m: Ms, name: str) {
+    if m.names.len() < 10 && !m.names.contains(name.clone()) {
+        m.names.push(name.clone())
+    }
+}
+
+/// An identifier terminated by `@`.
+priv fn Ms.ident(mut m: Ms) -> str fails { std.Malformed } {
+    let start: u64 = m.at
+    while m.next()? != '@' {}
+    if m.at == start + 1 { fail bad() }
+    m.s[start..m.at - 1].clone()
+}
+
+priv fn Ms.number(mut m: Ms) -> str fails { std.Malformed } {
+    let negative: bool = m.eat("?")
+    let c: u8 = m.next()?
+    let v: u64 = 0
+    if c >= '0' && c <= '9' {
+        v = (c - '0').to_u64() + 1
+    } else {
+        let d: u8 = c
+        loop (k: u32 = 0) {
+            if d == '@' { break }
+            if d < 'A' || d > 'P' || k >= 16 { fail bad() }
+            v = (v << 4) | (d - 'A').to_u64()
+            d = m.next()?
+            continue(k + 1)
+        }
+    }
+    if negative && v != 0 { "-$v" } else { "$v" }
+}
+
+priv fn operator_name(c: u8) -> Option<str> {
+    let codes: str = "23456789ACDEFGHIJKLMNOPQRSTUVWXYZ"
+    let names: [str; 33] = [
+        "operator new", "operator delete", "operator=", "operator>>", "operator<<", "operator!", "operator==",
+        "operator!=", "operator[]", "operator->", "operator*", "operator++", "operator--", "operator-",
+        "operator+", "operator&", "operator->*", "operator/", "operator%", "operator<", "operator<=",
+        "operator>", "operator>=", "operator,", "operator()", "operator~", "operator^", "operator|",
+        "operator&&", "operator||", "operator*=", "operator+=", "operator-=",
+    ]
+    let b: [u8] = codes
+    for i in 0..b.len() {
+        if b[i] == c { return .Some(names[i].clone()) }
+    }
+    .None
+}
+
+priv fn extended_name(c: u8) -> Option<str> {
+    let codes: str = "0123456789ABDEFGHIJLMNOPQSTUV"
+    let names: [str; 29] = [
+        "operator/=", "operator%=", "operator>>=", "operator<<=", "operator&=", "operator|=", "operator^=",
+        "`vftable'", "`vbtable'", "`vcall'", "`typeof'", "`local static guard'", "`vbase destructor'",
+        "`vector deleting destructor'", "`default constructor closure'", "`scalar deleting destructor'",
+        "`vector constructor iterator'", "`vector destructor iterator'", "`vector vbase constructor iterator'",
+        "`eh vector constructor iterator'", "`eh vector destructor iterator'",
+        "`eh vector vbase constructor iterator'", "`copy constructor closure'", "`udt returning'",
+        "`string'", "`local vftable'", "`local vftable constructor closure'", "operator new[]",
+        "operator delete[]",
+    ]
+    let b: [u8] = codes
+    for i in 0..b.len() {
+        if b[i] == c { return .Some(names[i].clone()) }
+    }
+    .None
+}
+
+/// The unqualified name that starts a symbol; `ctor` is set to 1 (constructor) or 2 (destructor).
+priv fn Ms.base_name(mut m: Ms, mut ctor: u8) -> str fails { std.Malformed } {
+    if m.eat("?$$") {
+        return m.template()?
+    }
+    if !m.eat("?") {
+        let n: str = m.ident()?
+        m.remember(n.clone())
+        return n
+    }
+    let c: u8 = m.next()?
+    if c == '0' { ctor = 1; return "" }
+    if c == '1' { ctor = 2; return "" }
+    if c == 'B' { return "operator cast" }
+    if c != '_' {
+        let .Some(name) = operator_name(c) else { fail bad() }
+        return name
+    }
+    let e: u8 = m.next()?
+    if e == 'R' {
+        let which: u8 = m.next()?
+        if which == '0' {
+            let t: str = m.type_text()?
+            if !m.eat("@8") { fail bad() }
+            return "$t `RTTI Type Descriptor'"
+        }
+        if which == '1' {
+            let _ = m.number()?
+            let _ = m.number()?
+            let _ = m.number()?
+            let _ = m.number()?
+            return "`RTTI Base Class Descriptor'"
+        }
+        if which == '2' { return "`RTTI Base Class Array'" }
+        if which == '3' { return "`RTTI Class Hierarchy Descriptor'" }
+        if which == '4' { return "`RTTI Complete Object Locator'" }
+        fail bad()
+    }
+    if e == '_' {
+        let which: u8 = m.next()?
+        if which == 'E' || which == 'F' {
+            let what: str = if which == 'E' { "dynamic initializer" } else { "dynamic atexit destructor" }
+            // Either a plain name or a whole nested symbol.
+            if m.peek() == '?' {
+                let inner: str = m.symbol()?
+                while m.peek() == '@' {
+                    m.at += 1
+                }
+                return "`$what for '$inner''"
+            }
+            let inner: str = m.ident()?
+            m.remember(inner.clone())
+            return "`$what for '$inner''"
+        }
+        if which == 'K' {
+            let suffix: str = m.ident()?
+            return "operator \"\"$suffix"
+        }
+        if which == 'L' { return "operator co_await" }
+        if which == 'M' { return "operator<=>" }
+        fail bad()
+    }
+    let .Some(name) = extended_name(e) else { fail bad() }
+    name
+}
+
+priv fn Ms.template(mut m: Ms) -> str fails { std.Malformed } {
+    m.depth += 1
+    if m.depth > 48 { fail bad() }
+    let outer_names: Vec<str> = std.mem.replace(mut m.names, [])
+    let outer_types: Vec<str> = std.mem.replace(mut m.types, [])
+    let ctor: u8 = 0
+    let name: str = m.base_name(mut ctor)?
+    if ctor != 0 { fail bad() }
+    name.push("<")
+    let first: bool = true
+    while !m.eat("@") {
+        if m.eat("$$$$V") || m.eat("$$$$Z") || m.eat("$$S") { continue }
+        let arg: str = if m.eat("$$0") { m.number()? } else { m.type_text()? }
+        if !first { name.push(",") }
+        name.push(arg)
+        first = false
+    }
+    if name.ends_with(">") { name.push(" ") }
+    name.push(">")
+    m.names = move outer_names
+    m.types = move outer_types
+    m.depth -= 1
+    m.remember(name.clone())
+    name
+}
+
+/// One scope component (innermost first).
+priv fn Ms.scope(mut m: Ms) -> str fails { std.Malformed } {
+    let c: u8 = m.peek()
+    if c >= '0' && c <= '9' {
+        m.at += 1
+        let i: u64 = (c - '0').to_u64()
+        if i >= m.names.len() { fail bad() }
+        return m.names[i].clone()
+    }
+    if m.eat("?$$") {
+        return m.template()?
+    }
+    if m.eat("?A") {
+        let _ = m.ident()?
+        let n: str = "`anonymous namespace'"
+        m.remember(n.clone())
+        return n
+    }
+    if m.peek() == '?' {
+        // A function-local scope: `?<number>?<symbol of the function>`.
+        m.at += 1
+        if m.peek() == '?' {
+            let inner: str = m.symbol()?
+            return "`$inner'"
+        }
+        let n: str = m.number()?
+        if !m.eat("?") { fail bad() }
+        let inner: str = m.symbol()?
+        return "`$inner'::`$n'"
+    }
+    let n: str = m.ident()?
+    m.remember(n.clone())
+    n
+}
+
+priv fn Ms.scopes(mut m: Ms) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    while !m.eat("@") {
+        if m.peek() == 0 { fail bad() }
+        out.push(m.scope()?)
+    }
+    out
+}
+
+priv fn qualify(scopes: Vec<str>, name: str) -> str {
+    let out: str = ""
+    for i in 0..scopes.len() {
+        out.push(scopes[scopes.len() - 1 - i])
+        out.push("::")
+    }
+    out.push(name)
+    out
+}
+
+/// A class, struct, union or enum name inside a type.
+priv fn Ms.type_name(mut m: Ms) -> str fails { std.Malformed } {
+    let first: str = m.scope()?
+    let scopes: Vec<str> = m.scopes()?
+    qualify(scopes, first)
+}
+
+priv fn simple_code(c: u8) -> Option<str> {
+    if c == 'C' { return .Some("signed char") }
+    if c == 'D' { return .Some("char") }
+    if c == 'E' { return .Some("unsigned char") }
+    if c == 'F' { return .Some("short") }
+    if c == 'G' { return .Some("unsigned short") }
+    if c == 'H' { return .Some("int") }
+    if c == 'I' { return .Some("unsigned int") }
+    if c == 'J' { return .Some("long") }
+    if c == 'K' { return .Some("unsigned long") }
+    if c == 'M' { return .Some("float") }
+    if c == 'N' { return .Some("double") }
+    if c == 'O' { return .Some("long double") }
+    if c == 'X' { return .Some("void") }
+    .None
+}
+
+priv fn cv_words(c: u8) -> str fails { std.Malformed } {
+    if c == 'A' { return "" }
+    if c == 'B' { return "const " }
+    if c == 'C' { return "volatile " }
+    if c == 'D' { return "const volatile " }
+    fail bad()
+}
+
+/// Return type and parameters of a function type, after the calling convention.
+priv fn Ms.function_type(mut m: Ms, star: str) -> str fails { std.Malformed } {
+    let _ = m.next()?
+    let ret: str = if m.eat("@") { "" } else { m.type_text()? }
+    let params: str = ""
+    if !m.eat("X") {
+        let first: bool = true
+        while !m.eat("@") {
+            if m.eat("Z") {
+                if !first { params.push(",") }
+                params.push("...")
+                break
+            }
+            let p: str = m.param_type()?
+            if !first { params.push(",") }
+            params.push(p)
+            first = false
+        }
+    } else {
+        params.push("void")
+    }
+    if !m.eat("Z") && !m.eat("_E") { fail bad() }
+    if star.len() == 0 { "$ret __cdecl($params)" } else { "$ret (__cdecl$star)($params)" }
+}
+
+priv fn Ms.param_type(mut m: Ms) -> str fails { std.Malformed } {
+    let c: u8 = m.peek()
+    if c >= '0' && c <= '9' {
+        m.at += 1
+        let i: u64 = (c - '0').to_u64()
+        if i >= m.types.len() { fail bad() }
+        return m.types[i].clone()
+    }
+    let start: u64 = m.at
+    let t: str = m.type_text()?
+    // Only encodings longer than one character are remembered.
+    if m.at - start > 1 && m.types.len() < 10 {
+        m.types.push(t.clone())
+    }
+    t
+}
+
+priv fn Ms.pointer(mut m: Ms, star: str, self_cv: str) -> str fails { std.Malformed } {
+    m.eat("E")
+    m.eat("I")
+    if m.eat("6") {
+        return m.function_type(star)?
+    }
+    if m.eat("8") {
+        let class: str = m.type_name()?
+        m.eat("E")
+        let _ = m.next()?
+        return m.function_type(" $class::*")?
+    }
+    let c: u8 = m.next()?
+    let cv: str = cv_words(c)?
+    let inner: str = m.type_text()?
+    let out: str = cv
+    out.push(inner)
+    out.push(" ")
+    out.push(star)
+    out.push(self_cv)
+    out
+}
+
+priv fn Ms.type_text(mut m: Ms) -> str fails { std.Malformed } {
+    m.depth += 1
+    if m.depth > 48 { fail bad() }
+    let out: str = m.type_inner()?
+    m.depth -= 1
+    out
+}
+
+priv fn Ms.type_inner(mut m: Ms) -> str fails { std.Malformed } {
+    if m.eat("$$$$Q") { return m.pointer("&&", "")? }
+    if m.eat("$$$$C") {
+        let c: u8 = m.next()?
+        let cv: str = cv_words(c)?
+        cv.push(m.type_text()?)
+        return cv
+    }
+    if m.eat("$$$$A6") { return m.function_type("")? }
+    if m.eat("$$$$BY") || m.eat("Y") {
+        let dims: str = m.number()?
+        let n: u64 = std.num.parse_u64(dims) catch { _ => 0u64 }
+        if n == 0 || n > 16 { fail bad() }
+        let tail: str = ""
+        for _ in 0..n {
+            tail.push("[${m.number()?}]")
+        }
+        let elem: str = m.type_text()?
+        elem.push(tail)
+        return elem
+    }
+    if m.eat("$$$$T") { return "std::nullptr_t" }
+    let c: u8 = m.next()?
+    if simple_code(c) is .Some(s) { return s }
+    if c == '_' {
+        let e: u8 = m.next()?
+        if e == 'N' { return "bool" }
+        if e == 'J' { return "__int64" }
+        if e == 'K' { return "unsigned __int64" }
+        if e == 'W' { return "wchar_t" }
+        if e == 'S' { return "char16_t" }
+        if e == 'U' { return "char32_t" }
+        if e == 'Q' { return "char8_t" }
+        if e == 'L' { return "__int128" }
+        if e == 'M' { return "unsigned __int128" }
+        fail bad()
+    }
+    if c == 'V' || c == 'U' || c == 'T' { return m.type_name()? }
+    if c == 'W' {
+        if !m.eat("4") { fail bad() }
+        return m.type_name()?
+    }
+    if c == 'P' { return m.pointer("*", "")? }
+    if c == 'Q' { return m.pointer("*", "const")? }
+    if c == 'R' { return m.pointer("*", "volatile")? }
+    if c == 'S' { return m.pointer("*", "const volatile")? }
+    if c == 'A' { return m.pointer("&", "")? }
+    if c == '?' {
+        let q: u8 = m.next()?
+        let cv: str = cv_words(q)?
+        cv.push(m.type_text()?)
+        return cv
+    }
+    fail bad()
+}
+
+/// `?name...@@` up to the end of its qualified name, then past its type encoding when nested.
+priv fn Ms.symbol(mut m: Ms) -> str fails { std.Malformed } {
+    if !m.eat("?") { fail bad() }
+    m.depth += 1
+    if m.depth > 48 { fail bad() }
+    let ctor: u8 = 0
+    let name: str = m.base_name(mut ctor)?
+    let scopes: Vec<str> = m.scopes()?
+    if ctor != 0 {
+        if scopes.is_empty() { fail bad() }
+        name = if ctor == 1 { scopes[0].clone() } else { "~${scopes[0]}" }
+    }
+    m.depth -= 1
+    let out: str = qualify(scopes, name)
+    if m.depth > 0 {
+        m.skip_encoding()?
+    }
+    out
+}
+
+/// Skips the type encoding of a symbol nested inside another name.
+priv fn Ms.skip_encoding(mut m: Ms) fails { std.Malformed } {
+    let c: u8 = m.next()?
+    if c >= '0' && c <= '4' {
+        let _ = m.type_text()?
+        m.eat("E")
+        let _ = m.next()?
+        return
+    }
+    // Member functions carry a `this` qualifier; static members (C, K, S) and free functions don't.
+    if c >= 'A' && c <= 'V' && c != 'C' && c != 'D' && c != 'K' && c != 'L' && c != 'S' && c != 'T' {
+        m.eat("E")
+        let _ = m.next()?
+    }
+    let _ = m.function_type("")?
+}
+
+priv fn msvc_parse(name: str) -> str fails { std.Malformed } {
+    let m: Ms = Ms { s: name.clone(), at: 0, names: [], types: [], depth: 0 }
+    m.symbol()?
+}
+
+/// The qualified name of an MSVC-decorated symbol.
+pub fn demangle_msvc(name: str) -> Option<str> {
+    if name.starts_with("??_C@") { return .Some("`string'") }
+    if !name.starts_with("?") { return .None }
+    let text: str = msvc_parse(name) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn demangle(name: str) -> str needs { Cxx } {
+    if demangle_msvc(name) is .Some(s) { return s }
+    if demangle_itanium(name) is .Some(s) { return s }
+    name.clone()
+}

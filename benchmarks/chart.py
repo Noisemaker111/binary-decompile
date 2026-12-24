@@ -84,7 +84,7 @@ def build():
     med = lambda row: row["median_s"]
     s = Svg()
     s.text(56, 78, "binary-decompile", 52, TEXT, 700)
-    s.text(56, 120, "Ghidra’s C++ decompiler from the command line, no Java. Written in Blood. Tested on Linux only.", 23, SOFT)
+    s.text(56, 120, "Ghidra’s C++ decompiler from the command line, no Java. Written in Blood. All timings here are Linux.", 23, SOFT)
     s.text(56, 156, "Median wall time, shorter is better. Time axes are logarithmic.", 19, GREEN, family=MONO)
     s.y = 184
 
@@ -174,7 +174,7 @@ def build():
         (f"{ms['attach to a running process']['median']:.0f} ms", "attach to a running process;", f"hook in {ms['install a hook']['median']:.0f} ms, out in {ms['remove it']['median']:.0f} ms"),
     ]
     s.panel(214, "Companion tool: runtime-hook (live function hooks)",
-            "Against its own small test program on Linux, 9 rounds. Not yet tried on a real game or real Windows.")
+            "Against its own small test program on Linux, 9 rounds. Not yet tried on a real game.")
     for i, (big, a, b) in enumerate(tiles):
         x = 60 + i * 375
         s.text(x, s.y + 134, big, 40, TEXT, 700)
@@ -186,7 +186,7 @@ def build():
     notes = [
         "Xeon E3-1270 v6 (4 cores / 8 threads), 62 GB, Linux 6.8. A shared, busy server: load average 3–15 while timing, about 13 for runtime-hook.",
         "Ghidra 12.2, OpenJDK 25, GNU objdump 2.42, llvm-pdbutil 18.1.3. radare2 and rizin not installed, so not compared. OS file cache warm.",
-        "Not tried: a Windows build of binary-decompile. Not supported: DWARF types (Linux binaries get generic types). x86-64 only.",
+        "Windows builds are not part of these numbers. Not supported: DWARF types (Linux binaries get generic types). x86-64 only.",
         "Scripts and raw samples: github.com/Noisemaker111/binary-decompile/tree/main/benchmarks",
     ]
     for line in notes:

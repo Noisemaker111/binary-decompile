@@ -105,7 +105,7 @@ Last measured:
 
 ![Benchmarks](benchmarks/binary-decompile-bench.png)
 
-Median wall time on a shared Xeon E3-1270 v6 (8 threads), load average 3 to 15.
+Median wall time on Linux (Windows has not been timed), on a shared Xeon E3-1270 v6 (8 threads), load average 3 to 15.
 
 | One command, new process | `binary-decompile` | Java Ghidra 12.2 headless |
 | --- | --- | --- |

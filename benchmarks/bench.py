@@ -15,10 +15,18 @@ with every raw sample. For Java Ghidra "import" is import plus auto-analysis int
 or "cold" (every file the tool reads is evicted before each run, and the eviction is checked); a row
 never compares a cold run with a warm one. Targeted timings all use a warm OS cache.
 """
-import argparse, ctypes, json, math, os, platform, re, select, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, ctypes, hashlib, json, math, os, platform, re, select, shutil, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+
+
+class Secs(float):
+    """Wall seconds that remember the CPU seconds (user and system, children included) spent."""
+    def __new__(cls, wall, cpu):
+        self = super().__new__(cls, wall)
+        self.cpu = cpu
+        return self
 
 
 def run(argv, stdin=None):
@@ -26,12 +34,13 @@ def run(argv, stdin=None):
     # GNU time reports the peak: a child forked straight from this script would inherit its size.
     with tempfile.NamedTemporaryFile("r") as peak:
         start = time.perf_counter()
-        done = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", peak.name, *argv],
+        done = subprocess.run(["/usr/bin/time", "-f", "%M %U %S", "-o", peak.name, *argv],
                               input=(stdin or "").encode(), capture_output=True)
         seconds = time.perf_counter() - start
         if done.returncode != 0:
             sys.exit(f"{argv}: exit {done.returncode}: {done.stderr[-2000:]!r}")
-        return seconds, int(peak.read().split()[-1]) / 1024, done.stdout.decode(errors="replace")
+        rss, user, system = peak.read().split()[-3:]
+        return Secs(seconds, float(user) + float(system)), int(rss) / 1024, done.stdout.decode(errors="replace")
 
 
 def summary(samples):
@@ -42,6 +51,7 @@ def summary(samples):
         "median_s": statistics.median(times),
         "p95_s": times[math.ceil(0.95 * len(times)) - 1],
         "peak_mb": max(m for _, m in samples),
+        "cpu_s": statistics.median(s.cpu for s, _ in samples),
         "samples_s": [round(t, 5) for t in times],
     }
 
@@ -319,7 +329,8 @@ def tree_pss_kb(root):
 def stream(argv, log, fifo=None):
     """Runs a tool whose log arrives on stdout (or on `fifo`): wall seconds, seconds to the first
     byte of the log, and peak memory of the whole process tree sampled every 100 ms."""
-    with open(log, "wb") as out, tempfile.TemporaryFile() as err:
+    with open(log, "wb") as out, tempfile.TemporaryFile() as err, tempfile.NamedTemporaryFile("r") as used:
+        argv = ["/usr/bin/time", "-f", "%U %S", "-o", used.name, *argv]
         if fifo:
             if os.path.exists(fifo):
                 os.unlink(fifo)
@@ -357,7 +368,8 @@ def stream(argv, log, fifo=None):
         if child.returncode != 0:
             err.seek(0)
             sys.exit(f"{argv}: exit {child.returncode}: {err.read()[-3000:]!r}")
-    return {"wall_s": seconds, "first_output_s": first, "peak_mb": peak / 1024}
+        cpu = sum(float(v) for v in used.read().split()[-2:])
+    return {"wall_s": seconds, "cpu_s": cpu, "first_output_s": first, "peak_mb": peak / 1024}
 
 
 def rows(samples):
@@ -368,6 +380,7 @@ def rows(samples):
         "p95_s": times[math.ceil(0.95 * len(times)) - 1],
         "first_output_median_s": statistics.median(s["first_output_s"] for s in samples),
         "peak_mb": max(s["peak_mb"] for s in samples),
+        "cpu_s": statistics.median(s["cpu_s"] for s in samples),
         "samples_s": [round(t, 4) for t in times],
     }
 
@@ -376,11 +389,12 @@ def timed(argv, log):
     """One single-process command writing its log to a file: exact peak RSS from GNU time."""
     with tempfile.NamedTemporaryFile("r") as peak, open(log, "wb") as out:
         start = time.perf_counter()
-        done = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", peak.name, *argv], stdout=out, stderr=subprocess.PIPE)
+        done = subprocess.run(["/usr/bin/time", "-f", "%M %U %S", "-o", peak.name, *argv], stdout=out, stderr=subprocess.PIPE)
         seconds = time.perf_counter() - start
         if done.returncode != 0:
             sys.exit(f"{argv}: exit {done.returncode}: {done.stderr[-2000:]!r}")
-        return seconds, int(peak.read().split()[-1]) / 1024
+        rss, user, system = peak.read().split()[-3:]
+        return Secs(seconds, float(user) + float(system)), int(rss) / 1024
 
 
 def paired_dump(tools, work, runs, cold_runs):
@@ -553,25 +567,27 @@ def bulk_decompile(args, binary, work):
     samples = {}
     add = lambda key, sample: samples.setdefault(key, []).append(sample)
     java_functions = []
-    for i in range(args.cold_runs):
+    for i in range(args.import_runs):
         print(f"{name}: import, warm cache {i + 1}", file=sys.stderr, flush=True)
         add(("java import", "warm"), java_import("import"))
         java_functions.append(count(log("java-import.c"), JAVA_HEADER))
-        add(("binary-decompile", "warm"), stream(ours, log("ours.c")))
-    for i in range(args.cold_runs):
-        print(f"{name}: analyzed, warm cache {i + 1}", file=sys.stderr, flush=True)
-        add(("java analyzed", "warm"), java_analyzed("analyzed"))
-        java_functions.append(count(log("java-analyzed.c"), JAVA_HEADER))
-        add(("binary-decompile", "warm"), stream(ours, log("ours.c")))
     still = {}
-    for i in range(args.cold_runs):
-        print(f"{name}: cold cache {i + 1}", file=sys.stderr, flush=True)
-        evict([args.tool, kit, binary])
-        still["binary-decompile"] = resident(binary)
-        add(("binary-decompile", "cold"), stream(ours, log("ours.c")))
-        evict([*java, project, os.path.expanduser("~/.config/ghidra"), binary])
-        still["java"] = resident(binary)
-        add(("java analyzed", "cold"), java_analyzed("analyzed"))
+    for cache in ("warm", "cold"):
+        for i in range(args.cold_runs):
+            print(f"{name}: analyzed, {cache} cache {i + 1}", file=sys.stderr, flush=True)
+            order = ["binary-decompile", "java"] if i % 2 == 0 else ["java", "binary-decompile"]
+            for who in order:
+                if who == "java":
+                    if cache == "cold":
+                        evict([*java, project, os.path.expanduser("~/.config/ghidra"), binary])
+                        still[who] = resident(binary)
+                    add(("java analyzed", cache), java_analyzed("analyzed"))
+                    java_functions.append(count(log("java-analyzed.c"), JAVA_HEADER))
+                else:
+                    if cache == "cold":
+                        evict([args.tool, kit, binary])
+                        still[who] = resident(binary)
+                    add(("binary-decompile", cache), stream(ours, log("ours.c")))
     print(f"{name}: import, cold cache", file=sys.stderr, flush=True)
     evict([*java, os.path.expanduser("~/.config/ghidra"), binary])
     add(("java import", "cold"), java_import("import"))
@@ -709,6 +725,7 @@ def main():
     ap.add_argument("--game-project", help="directory of the Java Ghidra project holding the analyzed game")
     ap.add_argument("--game-import-time", help="`/usr/bin/time -v` report of that import and analysis")
     ap.add_argument("--game-sample", type=int, default=2000)
+    ap.add_argument("--import-runs", type=int, default=1, help="Java imports with a warm cache")
     ap.add_argument("elf", nargs="*")
     args = ap.parse_args()
 
@@ -722,6 +739,16 @@ def main():
         "llvm_pdbutil": " ".join(run([args.pdbutil, "--version"])[2].split()[:6]),
         "nm": run(["nm", "--version"])[2].split("\n")[0],
     }}
+
+    def digest(path):
+        with open(path, "rb") as f:
+            return {"name": os.path.basename(path), "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+
+    inputs = [args.tool, args.pe, args.pdb, args.symtab, *args.elf]
+    result["inputs"] = [digest(os.path.realpath(p)) for p in inputs if p]
+    result["commit"] = run(["git", "-C", HERE, "rev-parse", "HEAD"])[2].strip()
+    result["command"] = "python3 -I benchmarks/bench.py " + " ".join(os.path.basename(a) if a.startswith("/") else a for a in sys.argv[1:])
+    result["captured_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def save():
         result["machine"]["load_at_end"] = os.getloadavg()

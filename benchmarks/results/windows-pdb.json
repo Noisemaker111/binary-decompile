@@ -1,0 +1,146 @@
+{
+ "platform": "windows-x86_64",
+ "exe": "ShooterGame.exe",
+ "exe_bytes": 82392680,
+ "pdb": "ShooterGame.pdb",
+ "pdb_bytes": 336015360,
+ "commit": "804d1ab69dc7f53bb40a9c6a8e520968ed945374",
+ "captured_at": "2026-12-25T00:34:25Z",
+ "command": "python -I benchmarks/bench_windows.py --section pdb ...",
+ "cache_note": "warm OS cache only; Windows page-cache eviction requires elevated privileges and was not performed",
+ "machine": {
+  "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+  "threads": 24,
+  "ram_gb": 64,
+  "os": "Windows 10.0.26300",
+  "processor_queue_length": 0
+ },
+ "inputs": [
+  {
+   "name": "binary-decompile.EXE",
+   "sha256": "61d71ccc9eca877137ea2334421ae4360016c5e3e06b6c9775404129702a547d"
+  },
+  {
+   "name": "ShooterGame.exe",
+   "sha256": "1e6f0ab5f69e6d523d93d3c351c69c855422bb9d3d7e4909c2861ccafffb9106"
+  },
+  {
+   "name": "ShooterGame.pdb",
+   "sha256": "401f0f7de6d9ff580b0ba60287adbd0a1e83901f971698e600297c03b44447bb"
+  }
+ ],
+ "types": {
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 0.7112,
+   "p95_s": 0.9065,
+   "cpu_s": 3.812,
+   "peak_mb": 395.08,
+   "samples_s": [
+    0.9065,
+    0.7112,
+    0.6777
+   ]
+  },
+  "llvm-pdbutil": {
+   "n": 3,
+   "median_s": 9.0567,
+   "p95_s": 9.2824,
+   "cpu_s": 8.578,
+   "peak_mb": 283.7,
+   "samples_s": [
+    9.0567,
+    9.2824,
+    8.9998
+   ]
+  }
+ },
+ "symbols": {
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 0.4706,
+   "p95_s": 0.4759,
+   "cpu_s": 1.516,
+   "peak_mb": 317.13,
+   "samples_s": [
+    0.4759,
+    0.4706,
+    0.4601
+   ]
+  },
+  "llvm-pdbutil": {
+   "n": 3,
+   "median_s": 0.6879,
+   "p95_s": 0.6953,
+   "cpu_s": 0.672,
+   "peak_mb": 144.07,
+   "samples_s": [
+    0.6554,
+    0.6879,
+    0.6953
+   ]
+  }
+ },
+ "single_queries": {
+  "struct AActor": {
+   "n": 3,
+   "median_s": 0.1295,
+   "p95_s": 0.151,
+   "cpu_s": 0.125,
+   "peak_mb": 67.7,
+   "samples_s": [
+    0.1282,
+    0.1295,
+    0.151
+   ]
+  },
+  "symbols PhysWalking": {
+   "n": 3,
+   "median_s": 0.148,
+   "p95_s": 0.1515,
+   "cpu_s": 0.141,
+   "peak_mb": 60.93,
+   "samples_s": [
+    0.1515,
+    0.1373,
+    0.148
+   ]
+  },
+  "decompile AActor::Destroy": {
+   "n": 3,
+   "median_s": 0.3738,
+   "p95_s": 0.5198,
+   "cpu_s": 0.359,
+   "peak_mb": 107.63,
+   "samples_s": [
+    0.5198,
+    0.3661,
+    0.3738
+   ]
+  },
+  "decompile AActor::Tick": {
+   "n": 3,
+   "median_s": 0.4239,
+   "p95_s": 0.4253,
+   "cpu_s": 0.422,
+   "peak_mb": 123.3,
+   "samples_s": [
+    0.4253,
+    0.4239,
+    0.4091
+   ]
+  },
+  "decompile PhysWalking": {
+   "n": 3,
+   "median_s": 5.2717,
+   "p95_s": 5.7437,
+   "cpu_s": 5.266,
+   "peak_mb": 221.85,
+   "samples_s": [
+    5.7437,
+    5.2717,
+    5.0812
+   ]
+  }
+ }
+}

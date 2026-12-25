@@ -1,0 +1,105 @@
+{
+ "platform": "windows-x86_64",
+ "binary": "PhysX3Common_x64.dll",
+ "functions_asked": 2463,
+ "p90": {
+  "rva": 1089232,
+  "size": 1714,
+  "name": "RayRTreeCallback<0,1>::processResults"
+ },
+ "commit": "804d1ab69dc7f53bb40a9c6a8e520968ed945374",
+ "captured_at": "2026-12-25T00:32:56Z",
+ "command": "python -I benchmarks/bench_windows.py --section physx ...",
+ "cache_note": "warm OS cache only; Windows page-cache eviction requires elevated privileges and was not performed",
+ "machine": {
+  "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+  "threads": 24,
+  "ram_gb": 64,
+  "os": "Windows 10.0.26300",
+  "processor_queue_length": 0
+ },
+ "inputs": [
+  {
+   "name": "binary-decompile.EXE",
+   "sha256": "61d71ccc9eca877137ea2334421ae4360016c5e3e06b6c9775404129702a547d"
+  },
+  {
+   "name": "PhysX3Common_x64.dll",
+   "sha256": "24a1cfb925fb34ae8aea1d8ed38914f15a695d94ba456b313322bd9a64be3319"
+  },
+  {
+   "name": "PhysX3Common_x64.pdb",
+   "sha256": "b9d8722e2092f90b41bcb34750e014f81bac770c4fee91fdc6c567d0165da230"
+  }
+ ],
+ "output": {
+  "binary-decompile": {
+   "lines": 279834,
+   "bytes": 11677464,
+   "warnings": 216
+  },
+  "java": {
+   "lines": 277090,
+   "bytes": 11512397,
+   "warnings": 791
+  }
+ },
+ "functions_written": {
+  "binary-decompile": 2463,
+  "java": 2463
+ },
+ "java_unnamed_functions": 626,
+ "warm": {
+  "java_import_s": 130.511,
+  "binary-decompile": {
+   "n": 3,
+   "median_s": 29.6921,
+   "p95_s": 29.7147,
+   "cpu_s": 166.688,
+   "peak_mb": 1275.67,
+   "samples_s": [
+    29.6921,
+    23.7364,
+    29.7147
+   ]
+  },
+  "java analyzed": {
+   "n": 3,
+   "median_s": 43.9182,
+   "p95_s": 45.0926,
+   "cpu_s": 209.047,
+   "peak_mb": 2327.29,
+   "samples_s": [
+    40.1518,
+    45.0926,
+    43.9182
+   ]
+  }
+ },
+ "one": {
+  "ours": {
+   "n": 3,
+   "median_s": 0.2588,
+   "p95_s": 0.3035,
+   "cpu_s": 0.172,
+   "peak_mb": 28.57,
+   "samples_s": [
+    0.2588,
+    0.3035,
+    0.1925
+   ]
+  },
+  "java": {
+   "n": 3,
+   "median_s": 11.1587,
+   "p95_s": 13.0888,
+   "cpu_s": 17.859,
+   "peak_mb": 2327.78,
+   "samples_s": [
+    13.0888,
+    11.1587,
+    10.4836
+   ]
+  }
+ }
+}

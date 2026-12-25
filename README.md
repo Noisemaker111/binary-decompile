@@ -142,11 +142,13 @@ parameters where this tool only knows them for PDB functions and C library impor
 
 ## Speed
 
-![Benchmarks](benchmarks/binary-decompile-bench.png)
+![Benchmarks (Linux x86-64)](benchmarks/binary-decompile-bench.png)
 
-Linux only (Windows has not been timed), on a shared, loaded Xeon E3-1270 v6 (8 threads). Three
-alternating rounds; a cold run reads private copies checked to be out of the OS cache. Raw samples
-are in [benchmarks/results](benchmarks/results).
+### Linux x86-64
+
+Measured on a shared, loaded Xeon E3-1270 v6 (8 threads). Three alternating rounds; a cold run
+reads private copies checked to be out of the OS cache. Raw samples are in
+[benchmarks/results](benchmarks/results).
 
 | Job (median, warm / cold cache) | `binary-decompile` | Java Ghidra, already analyzed |
 | --- | --- | --- |
@@ -172,7 +174,31 @@ same):
 | Layout of `AActor` | 0.17 s | `llvm-pdbutil` has to dump all types: 18 s |
 | Disassemble one function | 0.23 s, with PDB names | GNU `objdump`, without them: 0.08 s, **faster than us** |
 
-To repeat it (needs GNU `time`, `llvm-pdbutil`, Java, an unpacked Ghidra release and, for the
+### Windows x86-64
+
+![Benchmarks (Windows x86-64)](benchmarks/binary-decompile-windows-bench.png)
+
+Measured on Windows 11 (AMD Ryzen 9 3900X, 24 threads, 64 GB RAM). Three paired alternating rounds,
+warm OS cache only (Windows standby-list eviction requires elevated privileges and was not run).
+Raw samples are in [benchmarks/results/windows-physx.json](benchmarks/results/windows-physx.json)
+and [benchmarks/results/windows-pdb.json](benchmarks/results/windows-pdb.json).
+
+On the exact same PhysX DLL + PDB as Linux (identical SHA-256), Windows `binary-decompile.exe`
+emits the exact same 2,463 functions, 279,834 C lines and 216 warnings (against Java Ghidra's
+2,463 functions, 277,090 lines and 791 warnings) with zero crashes and 0/1,894 member-offset
+differences against `llvm-pdbutil` (0/393 sampled member-offset differences and 0 of 124,808
+classes missing on the 336 MB game PDB).
+
+| Job (median, warm cache) | `binary-decompile.exe` | The other tool |
+| --- | --- | --- |
+| All 2,463 functions of the PhysX DLL + PDB | 29.7 s, 1.25 GB (24 workers) | Java Ghidra, analyzed: 43.9 s, 2.27 GB; import and analysis 131 s once |
+| C of one 90th-percentile PhysX function | 0.26 s, 29 MB | Java Ghidra, analyzed: 11.2 s, 2.27 GB |
+| Every type of the 336 MB game PDB | 0.71 s, 395 MB | `llvm-pdbutil dump -types`: 9.06 s, 284 MB |
+| Every symbol of the 336 MB game PDB | 0.47 s, 317 MB | `llvm-pdbutil dump -publics`: 0.69 s, 144 MB |
+| Layout of `AActor` / symbols `--filter PhysWalking` | 0.13 s / 0.15 s | `llvm-pdbutil` dumps all types in 9.06 s |
+| C of `AActor::Destroy`, `AActor::Tick`, `PhysWalking` (82 MB exe + 336 MB PDB) | 0.37, 0.42, 5.27 s | not timed with Java Ghidra |
+
+To repeat it on Linux (needs GNU `time`, `llvm-pdbutil`, Java, an unpacked Ghidra release and, for the
 chart, `bench-chart`). Each `rounds` run stops inside its `--budget` and the next one resumes:
 
 ```sh
@@ -182,6 +208,15 @@ $B --section rounds --work r-physx --out benchmarks/results/bulk-physx.json Some
 $B --section bulk --bulk types,symbols --pe Game.exe --pdb Game.pdb --symtab "$(which node)" \
     --out benchmarks/results/bulk.json
 python3 -I benchmarks/chart.py
+```
+
+On Windows:
+
+```powershell
+python -I benchmarks/bench_windows.py --section physx --step bulk-round --dll PhysX3Common_x64.dll --pdb PhysX3Common_x64.pdb --ghidra GHIDRA_DIR --work TEMP_DIR --out benchmarks/results/windows-physx.json
+python -I benchmarks/bench_windows.py --section physx --step one --dll PhysX3Common_x64.dll --pdb PhysX3Common_x64.pdb --ghidra GHIDRA_DIR --work TEMP_DIR --out benchmarks/results/windows-physx.json
+python -I benchmarks/bench_windows.py --section pdb --exe ShooterGame.exe --pdb ShooterGame.pdb --out benchmarks/results/windows-pdb.json
+python -I benchmarks/chart.py
 ```
 
 ## License and credit

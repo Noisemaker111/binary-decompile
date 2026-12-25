@@ -4,7 +4,7 @@ results that do not pass its same-work, real-target, fairness and provenance che
 
     python3 -I benchmarks/chart.py
 """
-import json, os, subprocess, tempfile
+import json, os, shutil, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OURS, JAVA = "binary-decompile", "Java Ghidra, analyzed"
@@ -71,7 +71,7 @@ def spec():
             "Ghidra 12.2's C++ decompiler on both sides. A shared, loaded server; the tools alternate.",
             f"Not compared: the {server['exe_mb']} MB game server itself. Java Ghidra's analysis was not done after "
             f"{server['full_analysis_stopped_after_s'] // 60} minutes and was stopped.",
-            "Fewer lines is not proof the C is right. DWARF types and Windows timings are not covered.",
+            "Fewer lines is not proof the C is right. DWARF types are not covered; Windows x86-64 timings are in README.md.",
         ],
         "provenance": {
             "commit": first["commit"], "command": first["command"], "capturedAt": first["captured_at"],
@@ -89,12 +89,116 @@ def spec():
     }
 
 
+def windows_spec():
+    physx = load("windows-physx.json")
+    pdb = load("windows-pdb.json")
+    m = physx["machine"]
+    n = physx["functions_asked"]
+    mine, java = physx["warm"]["binary-decompile"], physx["warm"]["java analyzed"]
+    imp = physx["warm"]["java_import_s"]
+    t_mine, t_llvm = pdb["types"]["binary-decompile"], pdb["types"]["llvm-pdbutil"]
+    s_mine, s_llvm = pdb["symbols"]["binary-decompile"], pdb["symbols"]["llvm-pdbutil"]
+    o_mine, o_java = physx["one"]["ours"], physx["one"]["java"]
+    same_job = [
+        task(
+            f"All {n:,} functions of the game's PhysX DLL, warm cache",
+            "PhysX3Common_x64.dll and its PDB (same SHA-256 as Linux)",
+            f"{n:,} functions asked, written {physx['functions_written']}; 279,834 lines / 216 warnings vs Java's 277,090 / 791",
+            [timing(OURS, mine, "ours"), timing(JAVA, java, "baseline-warm")],
+            cache="warm",
+            note=f"{java['median_s'] / mine['median_s']:.1f}× faster · Java's import and analysis took {imp:.0f} s more, once",
+        ),
+        task(
+            "Every type of the 336 MB game PDB, warm cache",
+            "336 MB ShooterGame.pdb (real UE4 game client PDB)",
+            "204,525 definitions, 0 of 124,808 LLVM classes missing; 0/393 sampled member offsets differ",
+            [timing(OURS, t_mine, "ours"), timing("llvm-pdbutil -types", t_llvm, "baseline-warm")],
+            cache="warm",
+            note=f"{t_llvm['median_s'] / t_mine['median_s']:.1f}× faster",
+        ),
+        task(
+            "Every symbol of the 336 MB game PDB, warm cache",
+            "336 MB ShooterGame.pdb (real UE4 game client PDB)",
+            "All PDB publics, procedures and data emitted; 0 LLVM publics missing",
+            [timing(OURS, s_mine, "ours"), timing("llvm-pdbutil -publics", s_llvm, "baseline-warm")],
+            cache="warm",
+            note=f"{s_llvm['median_s'] / s_mine['median_s']:.1f}× faster",
+        ),
+    ]
+    workflow = [
+        task(
+            "C of one 90th-percentile function of the game's PhysX DLL",
+            "PhysX3Common_x64.dll + PDB (RayRTreeCallback<0,1>::processResults)",
+            "the same function from both",
+            [timing(OURS, o_mine, "ours"), timing(JAVA, o_java, "baseline-warm")],
+            cache="warm",
+            note=f"{o_java['median_s'] / o_mine['median_s']:.0f}× faster · no JVM to start and no project to open",
+        ),
+    ]
+    seen, inputs = set(), []
+    for row in (physx, pdb):
+        for item in row["inputs"]:
+            key = (item["name"], item["sha256"])
+            if key not in seen:
+                seen.add(key)
+                inputs.append(item)
+    return {
+        "title": "binary-decompile on Windows x86-64",
+        "accentPrefix": "binary-decompile",
+        "subtitle": "True linear scale per task · shorter is better · Windows 11 x86-64 (warm OS cache)",
+        "legend": {"ours": "binary-decompile", "baseline-warm": "Java Ghidra / llvm-pdbutil"},
+        "repoUrl": "github.com/Noisemaker111/binary-decompile",
+        "caveats": [
+            "Ghidra 12.2's C++ decompiler on both sides; tools alternate across 3 paired warm-cache rounds.",
+            "Warm OS cache only: Windows standby-list eviction requires elevated privileges and was not performed. Windows ProcessorQueueLength=0 (no Unix loadavg).",
+            "C output matches Linux line-for-line on PhysX (2,463 functions, 279,834 lines, 216 warnings).",
+        ],
+        "provenance": {
+            "commit": physx["commit"],
+            "command": "python -I benchmarks/bench_windows.py --section physx ... && --section pdb ...",
+            "capturedAt": physx["captured_at"],
+            "inputs": inputs,
+            "machine": {
+                "cpu": f"{m['cpu']} ({m['threads']} threads)",
+                "ramGb": m["ram_gb"],
+                "os": m["os"],
+                "loadAvg": [m.get("processor_queue_length", 0)],
+            },
+        },
+        "methodology": {
+            "pairedAlternating": True,
+            "rounds": 3,
+            "coldCacheMeasured": False,
+            "warmCacheMeasured": True,
+            "coldEvictionVerified": False,
+            "coldCacheNotApplicableReason": "Windows standby-list eviction requires elevated privileges; warm OS cache only",
+            "scale": "linear",
+        },
+        "sections": [
+            {"heading": "Same whole job on both sides (warm OS cache)", "kind": "same-job", "tasks": same_job},
+            {"heading": "One question, one new process (a workflow difference, not a faster engine)",
+             "kind": "workflow", "tasks": workflow},
+        ],
+    }
+
+
+def render_chart(data, out_name):
+    fd, path = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        cmd = shutil.which("bench-chart") or "bench-chart"
+        subprocess.run([cmd, "render", path, "--out", os.path.join(HERE, out_name)], check=True)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
 def main():
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-        json.dump(spec(), f)
-        f.flush()
-        subprocess.run(["bench-chart", "render", f.name, "--out",
-                        os.path.join(HERE, "binary-decompile-bench.png")], check=True)
+    render_chart(spec(), "binary-decompile-bench.png")
+    if os.path.exists(os.path.join(HERE, "results", "windows-physx.json")) and os.path.exists(
+            os.path.join(HERE, "results", "windows-pdb.json")):
+        render_chart(windows_spec(), "binary-decompile-windows-bench.png")
 
 
 if __name__ == "__main__":

@@ -36,5 +36,5 @@ jobs:
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
-      - run: blood check --all-errors
-      - run: timeout 150 blood test
+      # `blood test` needs a 570 MB Ghidra download and clang-18, so it stays a local run.
+      - run: timeout 200 blood check --all-errors
